@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import logging
 import time
 from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
+
+from astrbot.api import logger
 
 try:
     from astrbot.api.message_components import Image as AstrImage
@@ -18,8 +19,6 @@ except ImportError:  # pragma: no cover - unit test fallback without astrbot run
 
 from .db import AlbumDB
 from .image_ops import ImageRejectedError, inspect_and_stage_image, safe_unlink
-
-logger = logging.getLogger("astrbot_plugin_personal_album.buffer")
 
 
 def utc_now() -> datetime:

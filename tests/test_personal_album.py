@@ -15,7 +15,7 @@ import unittest
 import zlib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 # Load package without requiring AstrBot runtime
@@ -23,6 +23,30 @@ PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 PACKAGE_PARENT = PLUGIN_ROOT.parent
 if str(PACKAGE_PARENT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_PARENT))
+
+if "astrbot" not in sys.modules:
+    class _StubLogger:
+        def debug(self, *args, **kwargs):
+            pass
+
+        def info(self, *args, **kwargs):
+            pass
+
+        def warning(self, *args, **kwargs):
+            pass
+
+        def error(self, *args, **kwargs):
+            pass
+
+    _astrbot_mod = ModuleType("astrbot")
+    _astrbot_mod.__path__ = []  # mark as package
+    _astrbot_api_mod = ModuleType("astrbot.api")
+    _astrbot_api_mod.__path__ = []
+    _astrbot_api_mod.logger = _StubLogger()
+    _astrbot_api_mod.AstrBotConfig = dict
+    _astrbot_mod.api = _astrbot_api_mod
+    sys.modules["astrbot"] = _astrbot_mod
+    sys.modules["astrbot.api"] = _astrbot_api_mod
 
 from astrbot_plugin_personal_album.core.buffer import SessionBufferManager, to_iso
 from astrbot_plugin_personal_album.core.db import AlbumDB, format_photo_id, parse_photo_id
@@ -369,6 +393,21 @@ class PersonalAlbumTestSuite(unittest.TestCase):
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp_dir, ignore_errors=True)
+
+    def test_no_stdlib_logging_usage(self) -> None:
+        targets = [
+            PLUGIN_ROOT / "main.py",
+            PLUGIN_ROOT / "core" / "buffer.py",
+            PLUGIN_ROOT / "core" / "db.py",
+            PLUGIN_ROOT / "core" / "image_ops.py",
+            PLUGIN_ROOT / "core" / "retrieval.py",
+            PLUGIN_ROOT / "core" / "web_api.py",
+        ]
+        for file_path in targets:
+            src = file_path.read_text(encoding="utf-8")
+            self.assertNotIn("import logging", src, f"{file_path.name} must not import logging")
+            self.assertNotIn("logging.getLogger", src, f"{file_path.name} must not call logging.getLogger")
+            self.assertIn("from astrbot.api import logger", src, f"{file_path.name} must import logger from astrbot.api")
 
     def test_llm_tool_docstring_types_and_slot_coercion(self) -> None:
         supported_types = {"string", "number", "boolean", "object", "array"}

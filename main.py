@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 import re
 from pathlib import Path
 from typing import Any
+
+from astrbot.api import logger
 
 try:
     from astrbot.api import AstrBotConfig
@@ -70,7 +71,6 @@ from .core.retrieval import AlbumRetrievalEngine, _format_display_time
 from .core.web_api import AlbumWebAPI
 
 PLUGIN_NAME = "astrbot_plugin_personal_album"
-logger = logging.getLogger(PLUGIN_NAME)
 
 
 def _coerce_slot(raw_slot: Any) -> int | None:

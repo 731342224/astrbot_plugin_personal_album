@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-import logging
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
+
+from astrbot.api import logger
 
 try:
     from astrbot.api.web import error_response, file_response, json_response, request
@@ -38,8 +39,6 @@ from .image_ops import (
     safe_unlink,
 )
 from .retrieval import AlbumRetrievalEngine
-
-logger = logging.getLogger("astrbot_plugin_personal_album.web_api")
 
 
 def _safe_int(val: Any, default: int) -> int:

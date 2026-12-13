@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 import math
 import re
 import time
@@ -11,14 +10,14 @@ from array import array
 from datetime import datetime, timezone
 from typing import Any, Callable
 
+from astrbot.api import logger
+
 try:
     import numpy as np
 except ImportError:  # pragma: no cover - pure-Python array('f') fallback
     np = None  # type: ignore[assignment]
 
 from .db import AlbumDB, format_photo_id
-
-logger = logging.getLogger("astrbot_plugin_personal_album.retrieval")
 
 _RECENT_QUERIES = {"", "最近", "最新", "刚存的", "近期", "recent", "latest", "newest"}
 _TOKEN_RE = re.compile(r"[a-zA-Z0-9_]+|[\u4e00-\u9fff]+")

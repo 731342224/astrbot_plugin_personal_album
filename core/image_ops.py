@@ -6,7 +6,6 @@ import asyncio
 import base64
 import hashlib
 import io
-import logging
 import mimetypes
 import shutil
 import struct
@@ -14,13 +13,13 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from astrbot.api import logger
+
 try:
     from PIL import Image, ImageOps
 except ImportError:  # pragma: no cover - fallback when Pillow is absent in minimal envs
     Image = None  # type: ignore[assignment]
     ImageOps = None  # type: ignore[assignment]
-
-logger = logging.getLogger("astrbot_plugin_personal_album.image_ops")
 
 DISALLOWED_EXTENSIONS = {
     ".gif",

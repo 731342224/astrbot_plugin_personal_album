@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 import re
 import sqlite3
 import threading
 from pathlib import Path
 from typing import Any
 
-logger = logging.getLogger("astrbot_plugin_personal_album.db")
+from astrbot.api import logger
 
 _PHOTO_ID_RE = re.compile(r"^\s*(?:p_|P_|#)?(\d+)\s*$")
 
