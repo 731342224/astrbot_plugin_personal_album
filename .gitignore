@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Node.js (Note: views/album-panel/ is intentionally committed so AstrBot GitHub installs require no Node.js)
+frontend/node_modules/
+frontend/npm-debug.log*
+frontend/package-lock.json
+
+# Runtime & Local Data
+*.db
+*.db-wal
+*.db-shm
+data/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

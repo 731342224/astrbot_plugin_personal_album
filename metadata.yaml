@@ -1,0 +1,13 @@
+name: astrbot_plugin_personal_album
+display_name: 私人相册
+desc: 拟人化、无感交互的私人相册插件：主对话链路自主存图、两阶段文本混合检索找图、以及原生侧边栏可视化控制面板。
+version: "1.0.1"
+author: hilbe
+repo: "https://github.com/731342224/astrbot_plugin_personal_album"
+
+views:
+  - name: album-panel
+    target: plugin_page
+    title: 私人相册
+    description: 浏览机器人收到的全部照片（已收藏 / 暂存 / 已忽略），支持语义检索调试、编辑记忆卡片与索引管理
+    icon: views/album-panel/icon.png

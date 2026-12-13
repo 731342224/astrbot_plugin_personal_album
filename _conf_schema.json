@@ -1,0 +1,52 @@
+{
+  "private_chat_only": {
+    "description": "仅在私聊中启用私人相册",
+    "type": "bool",
+    "hint": "开启后仅监听和收藏私聊中的照片，避免群聊图片刷屏污染相册（推荐开启）。",
+    "default": true
+  },
+  "temp_ttl_minutes": {
+    "description": "临时缓冲保留时长（分钟）",
+    "type": "int",
+    "hint": "收到照片后先放入暂存缓冲池等待模型决策；超时未被收藏将转为已忽略状态。",
+    "default": 30
+  },
+  "ignored_retention_days": {
+    "description": "已忽略记录缩略图保留天数",
+    "type": "int",
+    "hint": "过期忽略的图片会立刻删除原图释放空间，仅保留极小 WebP 缩略图供面板审查；设为 0 则过期后直接彻底清除。",
+    "default": 7
+  },
+  "min_image_kb": {
+    "description": "最小接收图片体积（KB）",
+    "type": "int",
+    "hint": "小于此体积的图标、小表情或缩略碎片将被自动忽略，不进入缓冲池。",
+    "default": 10
+  },
+  "enable_embedding": {
+    "description": "启用异步文本向量索引",
+    "type": "bool",
+    "hint": "开启后在后台异步将照片描述、聊天语境和标签编码为向量，支持语义找图。",
+    "default": true
+  },
+  "embedding_provider_id": {
+    "description": "文本 Embedding 提供商",
+    "type": "string",
+    "hint": "从已启用的 Embedding 提供商中直接下拉选择；留空则自动使用第一个可用的 Embedding 提供商。",
+    "default": "",
+    "_special": "select_provider_embedding"
+  },
+  "rerank_provider_id": {
+    "description": "重排序（Rerank）提供商",
+    "type": "string",
+    "hint": "从已启用的 Rerank 提供商中直接下拉选择即可开启两阶段精排；留空则仅使用粗排。",
+    "default": "",
+    "_special": "select_provider_rerank"
+  },
+  "rerank_top_k": {
+    "description": "粗排召回候选数量",
+    "type": "int",
+    "hint": "第一阶段（关键词 + 向量余弦相似度）召回给 Rerank 精排的候选条数。",
+    "default": 15
+  }
+}
