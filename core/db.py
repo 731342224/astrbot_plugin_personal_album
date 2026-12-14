@@ -268,6 +268,91 @@ class AlbumDB:
 
         return self._run_sync(_op)
 
+    async def insert_manual_saved(
+        self,
+        *,
+        session_id: str,
+        user_id: str,
+        sha256: str,
+        file_path: str,
+        thumb_path: str,
+        width: int,
+        height: int,
+        file_size: int,
+        description: str,
+        context: str,
+        tags: str,
+        created_at: str,
+        embedding_status: str = "pending",
+    ) -> dict[str, Any]:
+        """Insert a manually uploaded photo directly in 'saved' state."""
+        return await asyncio.to_thread(
+            self._insert_manual_saved_sync,
+            session_id,
+            user_id,
+            sha256,
+            file_path,
+            thumb_path,
+            width,
+            height,
+            file_size,
+            description,
+            context,
+            normalize_tags(tags),
+            created_at,
+            embedding_status,
+        )
+
+    def _insert_manual_saved_sync(
+        self,
+        session_id: str,
+        user_id: str,
+        sha256: str,
+        file_path: str,
+        thumb_path: str,
+        width: int,
+        height: int,
+        file_size: int,
+        description: str,
+        context: str,
+        tags: str,
+        created_at: str,
+        embedding_status: str,
+    ) -> dict[str, Any]:
+        def _op(conn: sqlite3.Connection) -> dict[str, Any]:
+            cur = conn.execute(
+                """
+                INSERT INTO album_photos (
+                    session_id, user_id, status, slot_num, sha256,
+                    file_path, thumb_path, width, height, file_size,
+                    description, context, tags, source, embedding_status,
+                    created_at, saved_at, expires_at
+                ) VALUES (?, ?, 'saved', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual', ?, ?, ?, NULL)
+                """,
+                (
+                    session_id,
+                    user_id,
+                    sha256,
+                    file_path,
+                    thumb_path,
+                    width,
+                    height,
+                    file_size,
+                    description,
+                    context,
+                    tags,
+                    embedding_status,
+                    created_at,
+                    created_at,
+                ),
+            )
+            row_id = cur.lastrowid
+            conn.commit()
+            row = conn.execute("SELECT * FROM album_photos WHERE id = ?", (row_id,)).fetchone()
+            return _row_to_dict(row)  # type: ignore[return-value]
+
+        return self._run_sync(_op)
+
     async def get_photo(self, photo_id: int, include_embedding: bool = False) -> dict[str, Any] | None:
         """Fetch a single photo record by primary key."""
         return await asyncio.to_thread(self._get_photo_sync, photo_id, include_embedding)
@@ -499,47 +584,52 @@ class AlbumDB:
 
         self._run_sync(_op)
 
-    async def mark_ignored(self, photo_id: int, expires_at: str) -> None:
-        """Transition a buffered photo to 'ignored' and clear its original file_path."""
-        await asyncio.to_thread(self._mark_ignored_sync, photo_id, expires_at)
+    async def mark_ignored(self, photo_id: int, expires_at: str) -> bool:
+        """Transition a buffered photo to 'ignored' if still buffered."""
+        return await asyncio.to_thread(self._mark_ignored_sync, photo_id, expires_at)
 
-    def _mark_ignored_sync(self, photo_id: int, expires_at: str) -> None:
-        def _op(conn: sqlite3.Connection) -> None:
-            conn.execute(
+    def _mark_ignored_sync(self, photo_id: int, expires_at: str) -> bool:
+        def _op(conn: sqlite3.Connection) -> bool:
+            cur = conn.execute(
                 """
                 UPDATE album_photos
                 SET status = 'ignored',
                     file_path = NULL,
                     expires_at = ?
-                WHERE id = ?
+                WHERE id = ? AND status = 'buffered'
                 """,
                 (expires_at, photo_id),
             )
             conn.commit()
+            return bool(cur.rowcount and cur.rowcount > 0)
 
-        self._run_sync(_op)
+        return self._run_sync(_op)
 
     async def delete_photos(self, photo_ids: list[int]) -> list[dict[str, Any]]:
-        """Delete photo rows by ID and return the deleted rows (including file paths)."""
+        """Delete photo rows by ID in chunks and return deleted rows."""
         if not photo_ids:
             return []
         return await asyncio.to_thread(self._delete_photos_sync, photo_ids)
 
     def _delete_photos_sync(self, photo_ids: list[int]) -> list[dict[str, Any]]:
         def _op(conn: sqlite3.Connection) -> list[dict[str, Any]]:
-            placeholders = ",".join("?" for _ in photo_ids)
-            rows = conn.execute(
-                f"SELECT * FROM album_photos WHERE id IN ({placeholders})",
-                tuple(photo_ids),
-            ).fetchall()
-            if not rows:
-                return []
-            conn.execute(
-                f"DELETE FROM album_photos WHERE id IN ({placeholders})",
-                tuple(photo_ids),
-            )
+            deleted: list[dict[str, Any]] = []
+            chunk_size = 400
+            for idx in range(0, len(photo_ids), chunk_size):
+                chunk = photo_ids[idx : idx + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"SELECT * FROM album_photos WHERE id IN ({placeholders})",
+                    tuple(chunk),
+                ).fetchall()
+                if rows:
+                    conn.execute(
+                        f"DELETE FROM album_photos WHERE id IN ({placeholders})",
+                        tuple(chunk),
+                    )
+                    deleted.extend(_row_to_dict(r) for r in rows if r is not None)  # type: ignore[misc]
             conn.commit()
-            return [_row_to_dict(r) for r in rows if r is not None]  # type: ignore[misc]
+            return deleted
 
         return self._run_sync(_op)
 
@@ -736,11 +826,11 @@ class AlbumDB:
 
         return self._run_sync(_op)
 
-    async def get_stats(self) -> dict[str, Any]:
-        """Compute counts per status, embedding coverage, and session breakdown."""
-        return await asyncio.to_thread(self._get_stats_sync)
+    async def get_stats(self, current_embedding_model: str = "") -> dict[str, Any]:
+        """Compute counts per status, embedding coverage, model mismatch, and session breakdown."""
+        return await asyncio.to_thread(self._get_stats_sync, current_embedding_model)
 
-    def _get_stats_sync(self) -> dict[str, Any]:
+    def _get_stats_sync(self, current_embedding_model: str = "") -> dict[str, Any]:
         def _op(conn: sqlite3.Connection) -> dict[str, Any]:
             status_rows = conn.execute(
                 "SELECT status, COUNT(*) AS cnt FROM album_photos GROUP BY status"
@@ -795,6 +885,21 @@ class AlbumDB:
             ready_total = emb_counts.get("ready", 0)
             coverage = round((ready_total / saved_total) * 100, 1) if saved_total > 0 else 100.0
 
+            mismatched = 0
+            clean_model = (current_embedding_model or "").strip()
+            if clean_model and ready_total > 0:
+                mm_row = conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt FROM album_photos
+                    WHERE status = 'saved'
+                      AND embedding_status = 'ready'
+                      AND embedding_model != ''
+                      AND embedding_model != ?
+                    """,
+                    (clean_model,),
+                ).fetchone()
+                mismatched = int(mm_row["cnt"]) if mm_row else 0
+
             return {
                 "counts": counts,
                 "embedding": {
@@ -803,6 +908,8 @@ class AlbumDB:
                     "failed": emb_counts.get("failed", 0),
                     "total_saved": saved_total,
                     "coverage_pct": coverage,
+                    "current_model": clean_model,
+                    "mismatched": mismatched,
                 },
                 "sessions": sessions,
                 "top_tags": top_tags,

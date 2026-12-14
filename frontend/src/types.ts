@@ -66,6 +66,8 @@ export interface AlbumStats {
     failed: number
     total_saved: number
     coverage_pct: number
+    current_model?: string
+    mismatched?: number
   }
   sessions: SessionStat[]
   top_tags: Array<{ tag: string; count: number }>
@@ -79,6 +81,7 @@ export interface AlbumStats {
     private_chat_only: boolean
     temp_ttl_minutes: number
     ignored_retention_days: number
+    max_image_mb?: number
     enable_embedding: boolean
     rerank_enabled: boolean
     rerank_provider_id: string
@@ -100,6 +103,7 @@ export interface SearchDebugResponse {
   embedding_used: boolean
   rerank_used: boolean
   degraded_reason: string
+  filtered_out_count?: number
   coarse_ms: number
   rerank_ms: number
   total_ms: number

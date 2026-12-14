@@ -30,9 +30,11 @@ except ImportError:  # pragma: no cover - fallback for standalone unit tests
 from .buffer import SessionBufferManager, to_iso, utc_now
 from .db import AlbumDB, format_photo_id, normalize_tags, parse_photo_id
 from .image_ops import (
+    ImageRejectedError,
     compute_disk_usage_mb,
     file_exists,
     guess_image_mime,
+    inspect_and_stage_image,
     move_temp_to_saved,
     read_file_data_url,
     safe_resolve,
@@ -114,6 +116,13 @@ class AlbumWebAPI:
         except TypeError:
             return file_response(path, filename=filename, content_type=content_type)
 
+    def _check_write_auth(self) -> Any | None:
+        req = self._req()
+        if req is not None and hasattr(req, "username"):
+            if not str(req.username or "").strip():
+                return self._error("Unauthorized", status_code=401)
+        return None
+
     def register_routes(self) -> None:
         """Mount all plugin web endpoints onto AstrBot's WebUI API router."""
         register = getattr(self.context, "register_web_api", None)
@@ -126,10 +135,12 @@ class AlbumWebAPI:
             (f"{prefix}/stats", self.get_stats, ["GET"], "Get personal album stats"),
             (f"{prefix}/photos", self.list_photos, ["GET"], "List personal album photos"),
             (f"{prefix}/photos/search_debug", self.search_debug, ["POST"], "Debug hybrid photo retrieval"),
+            (f"{prefix}/photos/upload", self.upload_photo, ["POST"], "Manually upload photo into album"),
             (f"{prefix}/photos/<photo_id>/promote", self.promote_photo, ["POST"], "Promote buffered photo to saved"),
             (f"{prefix}/photos/<photo_id>/update", self.update_photo, ["POST"], "Update photo description/context/tags"),
             (f"{prefix}/photos/batch_delete", self.batch_delete, ["POST"], "Batch delete photos"),
             (f"{prefix}/reindex", self.reindex, ["GET", "POST"], "Rebuild missing embeddings or poll status"),
+            (f"{prefix}/cleanup", self.trigger_cleanup, ["POST"], "Run expired buffer cleanup immediately"),
             (f"{prefix}/media/thumb/<photo_id>", self.get_thumb_media, ["GET"], "Fetch thumbnail media"),
             (f"{prefix}/media/original/<photo_id>", self.get_original_media, ["GET"], "Fetch original photo media"),
         ]
@@ -138,7 +149,8 @@ class AlbumWebAPI:
 
     async def get_stats(self) -> Any:
         await self._ensure_ready()
-        stats = await self.db.get_stats()
+        active_model = self.retrieval.get_active_embedding_model()
+        stats = await self.db.get_stats(current_embedding_model=active_model)
         disk = await compute_disk_usage_mb(self.data_dir)
         cfg = self._get_config() or {}
         stats["disk"] = disk
@@ -146,6 +158,7 @@ class AlbumWebAPI:
             "private_chat_only": bool(cfg.get("private_chat_only", True)),
             "temp_ttl_minutes": _safe_int(cfg.get("temp_ttl_minutes", 30), 30),
             "ignored_retention_days": _safe_int(cfg.get("ignored_retention_days", 7), 7),
+            "max_image_mb": _safe_int(cfg.get("max_image_mb", 20), 20),
             "enable_embedding": bool(cfg.get("enable_embedding", True)),
             "rerank_enabled": bool(str(cfg.get("rerank_provider_id") or "").strip()),
             "rerank_provider_id": str(cfg.get("rerank_provider_id") or "").strip(),
@@ -213,65 +226,74 @@ class AlbumWebAPI:
 
     async def promote_photo(self, photo_id: str) -> Any:
         await self._ensure_ready()
+        auth_err = self._check_write_auth()
+        if auth_err is not None:
+            return auth_err
+
         pid = parse_photo_id(photo_id)
         if pid is None:
             return self._error("Invalid photo_id", status_code=400)
-
-        row = await self.db.get_photo(pid)
-        if not row:
-            return self._error("Photo not found", status_code=404)
-        if row.get("status") == "saved":
-            return self._json({"item": row, "deduplicated": False})
-
-        rel_file = row.get("file_path")
-        if not rel_file or not await file_exists(self.data_dir, rel_file):
-            return self._error("Original photo file is no longer available", status_code=400)
 
         req = self._req()
         payload = await req.json(default={})
         if not isinstance(payload, dict):
             payload = {}
 
-        desc = str(payload.get("description") or row.get("description") or "手动收入私人相册的照片").strip()
-        ctx = str(payload.get("context") or row.get("context") or "由用户在相册面板手动转正收藏").strip()
-        tags = normalize_tags(payload.get("tags") if "tags" in payload else row.get("tags", ""))
+        async with self.buffer.state_lock:
+            row = await self.db.get_photo(pid)
+            if not row:
+                return self._error("Photo not found", status_code=404)
+            if row.get("status") == "saved":
+                return self._json({"item": row, "deduplicated": False})
 
-        existing = await self.db.find_saved_by_sha256(str(row["session_id"]), str(row["sha256"]))
-        if existing and int(existing["id"]) != pid:
-            await safe_unlink(self.data_dir, rel_file)
-            await safe_unlink(self.data_dir, row.get("thumb_path"))
-            await self.db.delete_photos([pid])
-            return self._json({"item": existing, "deduplicated": True})
+            rel_file = row.get("file_path")
+            if not rel_file or not await file_exists(self.data_dir, rel_file):
+                return self._error("Original photo file is no longer available", status_code=400)
 
-        now = utc_now()
-        try:
-            saved_rel = await move_temp_to_saved(
-                self.data_dir,
-                str(rel_file),
-                str(row["sha256"]),
-                saved_dt=now,
+            desc = str(payload.get("description") or row.get("description") or "手动收入私人相册的照片").strip()
+            ctx = str(payload.get("context") or row.get("context") or "由用户在相册面板手动转正收藏").strip()
+            tags = normalize_tags(payload.get("tags") if "tags" in payload else row.get("tags", ""))
+
+            existing = await self.db.find_saved_by_sha256(str(row["session_id"]), str(row["sha256"]))
+            if existing and int(existing["id"]) != pid:
+                await safe_unlink(self.data_dir, rel_file)
+                await safe_unlink(self.data_dir, row.get("thumb_path"))
+                await self.db.delete_photos([pid])
+                return self._json({"item": existing, "deduplicated": True})
+
+            now = utc_now()
+            try:
+                saved_rel = await move_temp_to_saved(
+                    self.data_dir,
+                    str(rel_file),
+                    str(row["sha256"]),
+                    saved_dt=now,
+                )
+            except FileNotFoundError:
+                return self._error("Original photo file is missing on disk", status_code=404)
+
+            cfg = self._get_config() or {}
+            emb_status = "pending" if bool(cfg.get("enable_embedding", True)) else "none"
+            updated = await self.db.mark_saved(
+                photo_id=pid,
+                file_path=saved_rel,
+                description=desc,
+                context=ctx,
+                tags=tags,
+                source="manual",
+                saved_at=to_iso(now),
+                embedding_status=emb_status,
             )
-        except FileNotFoundError:
-            return self._error("Original photo file is missing on disk", status_code=404)
-
-        cfg = self._get_config() or {}
-        emb_status = "pending" if bool(cfg.get("enable_embedding", True)) else "none"
-        updated = await self.db.mark_saved(
-            photo_id=pid,
-            file_path=saved_rel,
-            description=desc,
-            context=ctx,
-            tags=tags,
-            source="manual",
-            saved_at=to_iso(now),
-            embedding_status=emb_status,
-        )
         if emb_status == "pending":
             self.retrieval.schedule_embedding(pid)
         return self._json({"item": updated, "deduplicated": False})
 
     async def update_photo(self, photo_id: str) -> Any:
         await self._ensure_ready()
+        auth_err = self._check_write_auth()
+        if auth_err is not None:
+            return auth_err
+
         pid = parse_photo_id(photo_id)
         if pid is None:
             return self._error("Invalid photo_id", status_code=400)
@@ -310,6 +332,10 @@ class AlbumWebAPI:
 
     async def batch_delete(self) -> Any:
         await self._ensure_ready()
+        auth_err = self._check_write_auth()
+        if auth_err is not None:
+            return auth_err
+
         req = self._req()
         payload = await req.json(default={})
         if not isinstance(payload, dict):
@@ -319,13 +345,17 @@ class AlbumWebAPI:
         if not isinstance(raw_ids, list) or not raw_ids:
             return self._error("Missing 'ids' list", status_code=400)
 
+        seen_ids: set[int] = set()
         parsed_ids: list[int] = []
         for item in raw_ids:
             pid = parse_photo_id(item)
-            if pid is not None:
+            if pid is not None and pid not in seen_ids:
+                seen_ids.add(pid)
                 parsed_ids.append(pid)
         if not parsed_ids:
             return self._error("No valid photo IDs provided", status_code=400)
+        if len(parsed_ids) > 500:
+            return self._error("Too many IDs in one batch (max 500)", status_code=400)
 
         deleted_rows = await self.db.delete_photos(parsed_ids)
         for row in deleted_rows:
@@ -339,12 +369,106 @@ class AlbumWebAPI:
             }
         )
 
+    async def upload_photo(self) -> Any:
+        await self._ensure_ready()
+        auth_err = self._check_write_auth()
+        if auth_err is not None:
+            return auth_err
+
+        req = self._req()
+        files_obj = await req.files()
+        upload_file = None
+        if files_obj:
+            upload_file = files_obj.get("file") if hasattr(files_obj, "get") else None
+            if upload_file is None and hasattr(files_obj, "values"):
+                vals = list(files_obj.values())
+                if vals:
+                    upload_file = vals[0]
+        if upload_file is None:
+            return self._error("Missing uploaded file", status_code=400)
+
+        form_obj = {}
+        if hasattr(req, "form"):
+            try:
+                form_obj = await req.form() or {}
+            except Exception:
+                form_obj = {}
+
+        session_id = str(form_obj.get("session_id", "") or "").strip() or "manual:webui"
+        desc = str(form_obj.get("description", "") or "").strip() or "手动上传至私人相册的照片"
+        ctx = str(form_obj.get("context", "") or "").strip() or "通过控制面板手动上传"
+        tags = normalize_tags(str(form_obj.get("tags", "") or ""))
+        orig_name = str(getattr(upload_file, "filename", "") or "upload.jpg")
+        user_id = str(getattr(req, "username", "") or "webui")
+
+        raw_bytes = await upload_file.read()
+        if not raw_bytes:
+            return self._error("Uploaded file is empty", status_code=400)
+
+        cfg = self._get_config() or {}
+        max_mb = max(0, _safe_int(cfg.get("max_image_mb", 20), 20))
+        try:
+            staged = await inspect_and_stage_image(
+                source=raw_bytes,
+                data_dir=self.data_dir,
+                min_image_kb=0,
+                orig_name=orig_name,
+                max_image_mb=max_mb,
+            )
+        except ImageRejectedError as exc:
+            return self._error(f"Unsupported or oversized image: {exc}", status_code=400)
+
+        existing = await self.db.find_saved_by_sha256(session_id, staged.sha256)
+        if existing:
+            await safe_unlink(self.data_dir, staged.file_path)
+            await safe_unlink(self.data_dir, staged.thumb_path)
+            return self._json({"item": existing, "deduplicated": True})
+
+        now = utc_now()
+        saved_rel = await move_temp_to_saved(
+            self.data_dir,
+            staged.file_path,
+            staged.sha256,
+            saved_dt=now,
+        )
+        emb_status = "pending" if bool(cfg.get("enable_embedding", True)) else "none"
+        item = await self.db.insert_manual_saved(
+            session_id=session_id,
+            user_id=user_id,
+            sha256=staged.sha256,
+            file_path=saved_rel,
+            thumb_path=staged.thumb_path,
+            width=staged.width,
+            height=staged.height,
+            file_size=staged.file_size,
+            description=desc,
+            context=ctx,
+            tags=tags,
+            created_at=to_iso(now),
+            embedding_status=emb_status,
+        )
+        if emb_status == "pending":
+            self.retrieval.schedule_embedding(int(item["id"]))
+        return self._json({"item": item, "deduplicated": False})
+
+    async def trigger_cleanup(self) -> Any:
+        await self._ensure_ready()
+        auth_err = self._check_write_auth()
+        if auth_err is not None:
+            return auth_err
+        res = await self.buffer.cleanup_expired_once()
+        return self._json(res)
+
     async def reindex(self) -> Any:
         await self._ensure_ready()
         req = self._req()
         method = str(getattr(req, "method", "GET") or "GET").upper()
         if method == "GET":
             return self._json({"state": self.retrieval.get_reindex_state()})
+
+        auth_err = self._check_write_auth()
+        if auth_err is not None:
+            return auth_err
 
         payload = await req.json(default={})
         if not isinstance(payload, dict):

@@ -1,5 +1,5 @@
-import React, { useEffect, useRef } from 'react'
-import { CheckSquare, Moon, Search, Sparkles, Sun, X } from 'lucide-react'
+import React, { useEffect, useRef, useState } from 'react'
+import { Calendar, CheckSquare, Moon, Search, Sparkles, Sun, Upload, X } from 'lucide-react'
 import { AlbumStats, PhotoStatus, ReindexState } from '../types'
 import { StatusPopover } from './StatusPopover'
 
@@ -16,10 +16,16 @@ interface HeaderBarProps {
   onSessionChange: (sessionId: string) => void
   selectedTag: string
   onClearTag: () => void
+  dateFrom: string
+  dateTo: string
+  onDateChange: (from: string, to: string) => void
   selectionMode: boolean
   onToggleSelectionMode: () => void
   reindexState: ReindexState | null
   onStartReindex: (force?: boolean) => void
+  onTriggerCleanup: () => void
+  onUploadFile: (file: File) => void
+  uploading?: boolean
   isMockMode: boolean
   onToggleMockTheme: () => void
 }
@@ -37,14 +43,33 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   onSessionChange,
   selectedTag,
   onClearTag,
+  dateFrom,
+  dateTo,
+  onDateChange,
   selectionMode,
   onToggleSelectionMode,
   reindexState,
   onStartReindex,
+  onTriggerCleanup,
+  onUploadFile,
+  uploading = false,
   isMockMode,
   onToggleMockTheme,
 }) => {
   const inputRef = useRef<HTMLInputElement>(null)
+  const fileInputRef = useRef<HTMLInputElement>(null)
+  const datePopoverRef = useRef<HTMLDivElement>(null)
+  const [dateOpen, setDateOpen] = useState(false)
+
+  useEffect(() => {
+    const onDocClick = (e: MouseEvent) => {
+      if (datePopoverRef.current && !datePopoverRef.current.contains(e.target as Node)) {
+        setDateOpen(false)
+      }
+    }
+    document.addEventListener('mousedown', onDocClick)
+    return () => document.removeEventListener('mousedown', onDocClick)
+  }, [])
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -197,11 +222,95 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
             ))}
           </select>
 
+          {/* Date Range Filter */}
+          <div ref={datePopoverRef} className="relative">
+            <button
+              type="button"
+              onClick={() => setDateOpen((v) => !v)}
+              className={`h-8 px-2.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition-colors ${
+                dateFrom || dateTo
+                  ? 'border-album-accent bg-album-accent/10 text-album-accent'
+                  : 'border-album-border bg-album-surface text-album-muted hover:text-album-text'
+              }`}
+              title="按日期范围筛选"
+            >
+              <Calendar className="w-3.5 h-3.5" />
+              {(dateFrom || dateTo) && (
+                <span className="hidden lg:inline tabular-nums">
+                  {dateFrom || '...'} ~ {dateTo || '...'}
+                </span>
+              )}
+            </button>
+
+            {dateOpen && (
+              <div className="absolute right-0 mt-2 w-64 rounded-xl border border-album-border bg-album-surface shadow-xl p-3 z-50 text-xs space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-album-text">日期筛选</span>
+                  {(dateFrom || dateTo) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onDateChange('', '')
+                        setDateOpen(false)
+                      }}
+                      className="text-[11px] text-album-accent hover:underline"
+                    >
+                      清空
+                    </button>
+                  )}
+                </div>
+                <div>
+                  <label className="block text-[11px] text-album-muted mb-1">开始日期</label>
+                  <input
+                    type="date"
+                    value={dateFrom}
+                    onChange={(e) => onDateChange(e.target.value, dateTo)}
+                    className="w-full h-7 px-2 rounded-lg border border-album-border bg-album-bg text-album-text text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-album-muted mb-1">结束日期</label>
+                  <input
+                    type="date"
+                    value={dateTo}
+                    onChange={(e) => onDateChange(dateFrom, e.target.value)}
+                    className="w-full h-7 px-2 rounded-lg border border-album-border bg-album-bg text-album-text text-xs"
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+
           <StatusPopover
             stats={stats}
             reindexState={reindexState}
             onStartReindex={onStartReindex}
+            onTriggerCleanup={onTriggerCleanup}
           />
+
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/*"
+            className="hidden"
+            onChange={(e) => {
+              const f = e.target.files?.[0]
+              if (f) {
+                onUploadFile(f)
+              }
+              e.target.value = ''
+            }}
+          />
+          <button
+            type="button"
+            disabled={uploading}
+            onClick={() => fileInputRef.current?.click()}
+            className="h-8 px-2.5 rounded-lg border border-album-border bg-album-surface text-xs font-medium text-album-text hover:bg-album-elevated disabled:opacity-50 flex items-center gap-1.5 transition-colors"
+            title="手动上传照片至私人相册"
+          >
+            <Upload className="w-3.5 h-3.5" />
+            <span className="hidden md:inline">{uploading ? '上传中...' : '上传'}</span>
+          </button>
 
           <button
             type="button"

@@ -23,6 +23,12 @@
     "hint": "小于此体积的图标、小表情或缩略碎片将被自动忽略，不进入缓冲池。",
     "default": 10
   },
+  "max_image_mb": {
+    "description": "最大接收图片体积（MB）",
+    "type": "int",
+    "hint": "超过此体积的超大原图将被自动跳过，防止占用过高内存（设为 0 表示不限制）。",
+    "default": 20
+  },
   "enable_embedding": {
     "description": "启用异步文本向量索引",
     "type": "bool",

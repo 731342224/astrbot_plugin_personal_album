@@ -22,6 +22,9 @@ export const App: React.FC = () => {
 
   const [selectedSession, setSelectedSession] = useState('')
   const [selectedTag, setSelectedTag] = useState('')
+  const [dateFrom, setDateFrom] = useState('')
+  const [dateTo, setDateTo] = useState('')
+  const [uploading, setUploading] = useState(false)
 
   const [selectionMode, setSelectionMode] = useState(false)
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set())
@@ -75,6 +78,8 @@ export const App: React.FC = () => {
           status: activeStatus,
           session_id: selectedSession || undefined,
           tag: selectedTag || undefined,
+          date_from: dateFrom || undefined,
+          date_to: dateTo || undefined,
           q: searchMode === 'local' && debouncedQuery ? debouncedQuery : undefined,
           page: targetPage,
           page_size: 60,
@@ -89,7 +94,7 @@ export const App: React.FC = () => {
         setLoading(false)
       }
     },
-    [activeStatus, selectedSession, selectedTag, searchMode, debouncedQuery, showToast],
+    [activeStatus, selectedSession, selectedTag, dateFrom, dateTo, searchMode, debouncedQuery, showToast],
   )
 
   useEffect(() => {
@@ -275,6 +280,8 @@ export const App: React.FC = () => {
         status: activeStatus,
         session_id: selectedSession || undefined,
         tag: selectedTag || undefined,
+        date_from: dateFrom || undefined,
+        date_to: dateTo || undefined,
         q: debouncedQuery || undefined,
         page: 1,
         page_size: 60,
@@ -282,6 +289,33 @@ export const App: React.FC = () => {
       setPhotos(list.items)
       const updated = list.items.find((p) => p.id === id)
       if (updated) setLightboxPhoto(updated)
+    }
+  }
+
+  const handleTriggerCleanup = async () => {
+    try {
+      const res = await albumClient.triggerCleanup()
+      showToast(`清理完成：忽略 ${res.ignored} 条，彻底清除 ${res.purged} 条`)
+      await Promise.all([fetchStats(), fetchPhotos(1, false)])
+    } catch {
+      showToast('清理过期记录失败')
+    }
+  }
+
+  const handleUploadFile = async (file: File) => {
+    setUploading(true)
+    try {
+      const res = await albumClient.uploadPhoto(file)
+      showToast(res.deduplicated ? '相册已有同图，已打开已有记录' : '已上传至私人相册，可补充描述')
+      if (activeStatus !== 'saved') {
+        setActiveStatus('saved')
+      }
+      await Promise.all([fetchStats(), fetchPhotos(1, false)])
+      setLightboxPhoto(res.item)
+    } catch {
+      showToast('上传失败，请检查文件格式与体积限制')
+    } finally {
+      setUploading(false)
     }
   }
 
@@ -309,6 +343,12 @@ export const App: React.FC = () => {
         onSessionChange={setSelectedSession}
         selectedTag={selectedTag}
         onClearTag={() => setSelectedTag('')}
+        dateFrom={dateFrom}
+        dateTo={dateTo}
+        onDateChange={(from, to) => {
+          setDateFrom(from)
+          setDateTo(to)
+        }}
         selectionMode={selectionMode}
         onToggleSelectionMode={() => {
           setSelectionMode((prev) => {
@@ -318,6 +358,9 @@ export const App: React.FC = () => {
         }}
         reindexState={reindexState}
         onStartReindex={handleStartReindex}
+        onTriggerCleanup={handleTriggerCleanup}
+        onUploadFile={handleUploadFile}
+        uploading={uploading}
         isMockMode={albumClient.isMockMode()}
         onToggleMockTheme={() => albumClient.toggleMockTheme()}
       />
@@ -326,7 +369,7 @@ export const App: React.FC = () => {
         photos={photos}
         loading={loading}
         activeStatus={activeStatus}
-        hasFilter={Boolean(searchQuery || selectedSession || selectedTag)}
+        hasFilter={Boolean(searchQuery || selectedSession || selectedTag || dateFrom || dateTo)}
         selectionMode={selectionMode}
         selectedIds={selectedIds}
         onToggleSelect={handleToggleSelect}
@@ -337,6 +380,8 @@ export const App: React.FC = () => {
           setDebouncedQuery('')
           setSelectedSession('')
           setSelectedTag('')
+          setDateFrom('')
+          setDateTo('')
           setSemanticResult(null)
           setSearchMode('local')
         }}

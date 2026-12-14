@@ -1,4 +1,4 @@
-import React from 'react'
+import React, { useEffect, useState } from 'react'
 import { CheckCircle2, Trash2, X } from 'lucide-react'
 import { PhotoStatus } from '../types'
 
@@ -19,6 +19,12 @@ export const FloatingActionBar: React.FC<FloatingActionBarProps> = ({
   onBatchDelete,
   onCancel,
 }) => {
+  const [confirmDelete, setConfirmDelete] = useState(false)
+
+  useEffect(() => {
+    setConfirmDelete(false)
+  }, [selectedCount])
+
   if (selectedCount <= 0) return null
 
   return (
@@ -29,7 +35,7 @@ export const FloatingActionBar: React.FC<FloatingActionBarProps> = ({
         </span>
         <div className="w-px h-4 bg-album-border mx-1" />
 
-        {activeStatus === 'buffered' && (
+        {activeStatus === 'buffered' && !confirmDelete && (
           <button
             type="button"
             disabled={busy}
@@ -41,15 +47,37 @@ export const FloatingActionBar: React.FC<FloatingActionBarProps> = ({
           </button>
         )}
 
-        <button
-          type="button"
-          disabled={busy}
-          onClick={onBatchDelete}
-          className="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-red-500/10 text-red-500 font-medium hover:bg-red-500/20 disabled:opacity-50 transition-colors"
-        >
-          <Trash2 className="w-3.5 h-3.5" />
-          批量删除
-        </button>
+        {confirmDelete ? (
+          <>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={onBatchDelete}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-red-500 text-white font-medium hover:bg-red-600 disabled:opacity-50 transition-colors"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              确认永久删除 {selectedCount} 项
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => setConfirmDelete(false)}
+              className="px-2.5 py-1.5 rounded-full text-album-muted hover:text-album-text hover:bg-album-elevated transition-colors"
+            >
+              返回
+            </button>
+          </>
+        ) : (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => setConfirmDelete(true)}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-red-500/10 text-red-500 font-medium hover:bg-red-500/20 disabled:opacity-50 transition-colors"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            批量删除
+          </button>
+        )}
 
         <button
           type="button"

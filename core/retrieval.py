@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import calendar
 import math
 import re
 import time
 from array import array
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from typing import Any, Callable
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from astrbot.api import logger
 
@@ -21,6 +23,61 @@ from .db import AlbumDB, format_photo_id
 
 _RECENT_QUERIES = {"", "最近", "最新", "刚存的", "近期", "recent", "latest", "newest"}
 _TOKEN_RE = re.compile(r"[a-zA-Z0-9_]+|[\u4e00-\u9fff]+")
+_DEFAULT_TZ_NAME = "Asia/Shanghai"
+_YEAR_MONTH_RE = re.compile(r"(\d{4})\s*年\s*(\d{1,2})\s*月")
+_MONTH_ONLY_RE = re.compile(r"(?<!\d)(\d{1,2})\s*月")
+_TIME_FILLER_RE = re.compile(
+    r"(今天|今日|昨天|昨日|前天|最近三天|近三天|这几天|本周|这周|这星期|上周|上星期|本月|这个月|上个月|上月|今年|去年|"
+    r"\d{4}\s*年\s*\d{1,2}\s*月|\d{1,2}\s*月|发的那张|发的照片|发的图|那张图|那张照片|照片|图片|找一下|发我|给我|看看|的)"
+)
+
+
+def resolve_timezone(context: Any = None, umo: str | None = None) -> tzinfo:
+    """Resolve AstrBot's configured timezone (defaults to Asia/Shanghai)."""
+    tz_name = ""
+    if context is not None and hasattr(context, "get_config"):
+        cfg = None
+        if umo:
+            try:
+                cfg = context.get_config(umo=umo)
+            except TypeError:
+                cfg = None
+            except Exception:
+                cfg = None
+        if cfg is None:
+            try:
+                cfg = context.get_config()
+            except Exception:
+                cfg = None
+        if isinstance(cfg, dict):
+            tz_name = str(cfg.get("timezone") or "").strip()
+
+    for candidate in (tz_name, _DEFAULT_TZ_NAME):
+        if not candidate:
+            continue
+        try:
+            return ZoneInfo(candidate)
+        except ZoneInfoNotFoundError:
+            continue
+        except Exception:
+            continue
+    return timezone(timedelta(hours=8))
+
+
+def _parse_iso_to_local(iso_str: str | None, tz: tzinfo | None = None) -> datetime | None:
+    if not iso_str:
+        return None
+    text = str(iso_str).strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    target_tz = tz or resolve_timezone()
+    return dt.astimezone(target_tz)
 
 
 def pack_embedding(vec: list[float] | tuple[float, ...]) -> bytes:
@@ -38,20 +95,90 @@ def unpack_embedding(blob: bytes) -> list[float]:
     return list(arr)
 
 
-def _format_display_time(iso_str: str | None) -> str:
-    if not iso_str:
-        return ""
-    text = str(iso_str).strip()
-    try:
-        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+def _format_display_time(iso_str: str | None, tz: tzinfo | None = None) -> str:
+    dt = _parse_iso_to_local(iso_str, tz=tz)
+    if dt is not None:
         return dt.strftime("%Y-%m-%d %H:%M")
-    except ValueError:
-        return text[:16].replace("T", " ")
+    return str(iso_str or "")[:16].replace("T", " ")
 
 
-def build_memory_card(row: dict[str, Any]) -> str:
+def _parse_relative_time_range(
+    query: str,
+    now_local: datetime,
+) -> tuple[tuple[datetime, datetime] | None, str]:
+    """Extract an optional local-timezone date window and remaining semantic query."""
+    q = (query or "").strip()
+    if not q:
+        return None, ""
+
+    day_start = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+    day_end = now_local.replace(hour=23, minute=59, second=59, microsecond=999999)
+    time_range: tuple[datetime, datetime] | None = None
+
+    if "今天" in q or "今日" in q:
+        time_range = (day_start, day_end)
+    elif "昨天" in q or "昨日" in q:
+        s = day_start - timedelta(days=1)
+        time_range = (s, s + timedelta(days=1) - timedelta(microseconds=1))
+    elif "前天" in q:
+        s = day_start - timedelta(days=2)
+        time_range = (s, s + timedelta(days=1) - timedelta(microseconds=1))
+    elif "近三天" in q or "最近三天" in q or "这几天" in q:
+        s = day_start - timedelta(days=2)
+        time_range = (s, day_end)
+    elif "本周" in q or "这周" in q or "这星期" in q:
+        s = day_start - timedelta(days=day_start.weekday())
+        time_range = (s, day_end)
+    elif "上周" in q or "上星期" in q:
+        this_mon = day_start - timedelta(days=day_start.weekday())
+        s = this_mon - timedelta(days=7)
+        time_range = (s, this_mon - timedelta(microseconds=1))
+    elif "本月" in q or "这个月" in q:
+        s = day_start.replace(day=1)
+        time_range = (s, day_end)
+    elif "上个月" in q or "上月" in q:
+        first_this = day_start.replace(day=1)
+        last_prev_end = first_this - timedelta(microseconds=1)
+        s = last_prev_end.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        time_range = (s, last_prev_end)
+    elif "去年" in q:
+        y = now_local.year - 1
+        s = day_start.replace(year=y, month=1, day=1)
+        e = day_end.replace(year=y, month=12, day=31)
+        time_range = (s, e)
+    elif "今年" in q:
+        s = day_start.replace(month=1, day=1)
+        time_range = (s, day_end)
+    else:
+        ym = _YEAR_MONTH_RE.search(q)
+        if ym:
+            y, m = int(ym.group(1)), int(ym.group(2))
+            if 1 <= m <= 12:
+                last_day = calendar.monthrange(y, m)[1]
+                s = day_start.replace(year=y, month=m, day=1)
+                e = day_end.replace(year=y, month=m, day=last_day)
+                time_range = (s, e)
+        else:
+            mo = _MONTH_ONLY_RE.search(q)
+            if mo:
+                m = int(mo.group(1))
+                if 1 <= m <= 12:
+                    y = now_local.year if m <= now_local.month else now_local.year - 1
+                    last_day = calendar.monthrange(y, m)[1]
+                    s = day_start.replace(year=y, month=m, day=1)
+                    e = day_end.replace(year=y, month=m, day=last_day)
+                    time_range = (s, e)
+
+    if time_range is None:
+        return None, q
+
+    stripped = _TIME_FILLER_RE.sub("", q).strip()
+    return time_range, stripped
+
+
+def build_memory_card(row: dict[str, Any], tz: tzinfo | None = None) -> str:
     """Build a compact text memory card for embedding and reranking."""
-    ts = _format_display_time(row.get("saved_at") or row.get("created_at"))
+    ts = _format_display_time(row.get("saved_at") or row.get("created_at"), tz=tz)
     desc = str(row.get("description") or "").strip()
     ctx = str(row.get("context") or "").strip()
     tags = str(row.get("tags") or "").strip()
@@ -84,14 +211,14 @@ def _extract_terms(text: str) -> tuple[set[str], set[str]]:
     return primary, cjk_chars
 
 
-def _keyword_score(query: str, row: dict[str, Any]) -> float:
+def _keyword_score(query: str, row: dict[str, Any], tz: tzinfo | None = None) -> float:
     q = query.strip().lower()
     if not q:
         return 0.0
     desc = str(row.get("description") or "")
     ctx = str(row.get("context") or "")
     tags = str(row.get("tags") or "")
-    ts = _format_display_time(row.get("saved_at") or row.get("created_at"))
+    ts = _format_display_time(row.get("saved_at") or row.get("created_at"), tz=tz)
     pid = str(row.get("photo_id") or format_photo_id(int(row["id"])))
     haystack = f"{pid} {ts} {desc} {ctx} {tags}".lower()
 
@@ -207,6 +334,15 @@ class AlbumRetrievalEngine:
     def _cfg(self) -> dict[str, Any]:
         return self._get_config() or {}
 
+    def get_timezone(self, umo: str | None = None) -> tzinfo:
+        """Resolve AstrBot's configured timezone for display and time queries."""
+        return resolve_timezone(self.context, umo=umo)
+
+    def get_active_embedding_model(self) -> str:
+        """Return currently active embedding model identifier (or empty if disabled)."""
+        _, model_name = self._resolve_embedding_provider()
+        return model_name
+
     def _resolve_embedding_provider(self) -> tuple[Any | None, str]:
         cfg = self._cfg()
         if not bool(cfg.get("enable_embedding", True)):
@@ -298,7 +434,8 @@ class AlbumRetrievalEngine:
             )
             return False
 
-        card = build_memory_card(row)
+        tz = self.get_timezone(umo=row.get("session_id"))
+        card = build_memory_card(row, tz=tz)
         if not card:
             await self.db.update_embedding(
                 photo_id=photo_id,
@@ -408,11 +545,14 @@ class AlbumRetrievalEngine:
         query: str,
         limit: int = 5,
         enable_rerank: bool | None = None,
+        filter_irrelevant: bool = True,
     ) -> dict[str, Any]:
-        """Run two-stage hybrid search (keyword + vector coarse -> optional rerank)."""
+        """Run two-stage hybrid search (keyword + vector + time boost -> optional rerank)."""
         t0 = time.perf_counter()
         safe_limit = max(1, min(30, int(limit)))
         clean_query = (query or "").strip()
+        tz = self.get_timezone(umo=session_id)
+        now_local = datetime.now(tz)
 
         rows = await self.db.list_saved_for_search(session_id=session_id)
         if not rows:
@@ -422,6 +562,7 @@ class AlbumRetrievalEngine:
                 "embedding_used": False,
                 "rerank_used": False,
                 "degraded_reason": "",
+                "filtered_out_count": 0,
                 "coarse_ms": 0.0,
                 "rerank_ms": 0.0,
                 "total_ms": 0.0,
@@ -447,16 +588,47 @@ class AlbumRetrievalEngine:
                 "embedding_used": False,
                 "rerank_used": False,
                 "degraded_reason": "",
+                "filtered_out_count": 0,
                 "coarse_ms": total_ms,
                 "rerank_ms": 0.0,
                 "total_ms": total_ms,
             }
 
-        # Stage 1: Coarse ranking (Keyword + optional Embedding cosine similarity)
+        time_range, semantic_q = _parse_relative_time_range(clean_query, now_local)
+        if time_range is not None and not semantic_q:
+            t_start, t_end = time_range
+            matched: list[dict[str, Any]] = []
+            for r in rows:
+                local_dt = _parse_iso_to_local(r.get("saved_at") or r.get("created_at"), tz=tz)
+                if local_dt is not None and t_start <= local_dt <= t_end:
+                    item = {k: v for k, v in r.items() if k != "embedding"}
+                    item["scores"] = {
+                        "keyword_score": 1.0,
+                        "vector_score": None,
+                        "coarse_score": 1.0,
+                        "rerank_score": None,
+                        "final_score": 1.0,
+                    }
+                    matched.append(item)
+            total_ms = round((time.perf_counter() - t0) * 1000, 2)
+            return {
+                "items": matched[:safe_limit],
+                "query": clean_query,
+                "embedding_used": False,
+                "rerank_used": False,
+                "degraded_reason": "",
+                "filtered_out_count": max(0, len(rows) - len(matched)),
+                "coarse_ms": total_ms,
+                "rerank_ms": 0.0,
+                "total_ms": total_ms,
+            }
+
+        # Stage 1: Coarse ranking (Keyword + optional Embedding cosine similarity + Time boost)
         emb_provider, _ = self._resolve_embedding_provider()
         query_vec: list[float] | None = None
         embedding_used = False
         degraded_reason = ""
+        search_text = semantic_q or clean_query
 
         has_any_blob = any(bool(r.get("embedding")) for r in rows)
         if emb_provider is not None and has_any_blob:
@@ -475,15 +647,32 @@ class AlbumRetrievalEngine:
             vec_scores = [0.0] * len(rows)
 
         scored: list[tuple[float, dict[str, Any]]] = []
+        filtered_out_count = 0
         for idx, row in enumerate(rows):
-            kw = _keyword_score(clean_query, row)
+            kw = _keyword_score(search_text, row, tz=tz)
+            time_boost = 0.0
+            if time_range is not None:
+                local_dt = _parse_iso_to_local(row.get("saved_at") or row.get("created_at"), tz=tz)
+                if local_dt is not None and time_range[0] <= local_dt <= time_range[1]:
+                    time_boost = 0.28
+
             has_blob = bool(row.get("embedding"))
             if embedding_used and has_blob:
                 vec = vec_scores[idx]
-                coarse = 0.72 * vec + 0.28 * kw
+                coarse = min(1.0, (0.72 * vec + 0.28 * kw) + time_boost)
             else:
                 vec = None  # type: ignore[assignment]
-                coarse = kw
+                coarse = min(1.0, kw + time_boost)
+
+            if filter_irrelevant:
+                if embedding_used and has_blob:
+                    if kw <= 0.0 and time_boost <= 0.0 and (vec is None or vec < 0.28):
+                        filtered_out_count += 1
+                        continue
+                else:
+                    if kw <= 0.0 and time_boost <= 0.0:
+                        filtered_out_count += 1
+                        continue
 
             item = {k: v for k, v in row.items() if k != "embedding"}
             item["scores"] = {
@@ -493,6 +682,7 @@ class AlbumRetrievalEngine:
                 "rerank_score": None,
                 "final_score": round(coarse, 4),
             }
+            item["_time_boost"] = time_boost
             scored.append((coarse, item))
 
         scored.sort(
@@ -523,7 +713,7 @@ class AlbumRetrievalEngine:
 
         if should_rerank:
             t_rr = time.perf_counter()
-            docs = [build_memory_card(c) for c in candidates]
+            docs = [build_memory_card(c, tz=tz) for c in candidates]
             try:
                 rr_results = await asyncio.wait_for(
                     rerank_provider.rerank(query=clean_query, documents=docs, top_n=safe_limit),
@@ -549,19 +739,26 @@ class AlbumRetrievalEngine:
                             score_val = round(float(r_score), 4)
                             cand["scores"]["rerank_score"] = score_val
                             cand["scores"]["final_score"] = score_val
+                            if filter_irrelevant:
+                                kw_val = cand["scores"]["keyword_score"]
+                                vec_val = cand["scores"]["vector_score"] or 0.0
+                                t_boost = float(cand.get("_time_boost") or 0.0)
+                                if score_val < 0.08 and kw_val <= 0.0 and t_boost <= 0.0 and vec_val < 0.35:
+                                    filtered_out_count += 1
+                                    continue
                             reranked_items.append(cand)
                     if reranked_items:
                         for idx, cand in enumerate(candidates):
                             if idx not in used_indices and len(reranked_items) < safe_limit:
                                 reranked_items.append(cand)
-                        candidates = reranked_items
-                        rerank_used = True
-                        logger.debug(
-                            "Rerank (%s) applied on %d candidates in %.1fms",
-                            rerank_id,
-                            len(docs),
-                            rerank_ms,
-                        )
+                    candidates = reranked_items
+                    rerank_used = True
+                    logger.debug(
+                        "Rerank (%s) applied on %d candidates in %.1fms",
+                        rerank_id,
+                        len(docs),
+                        rerank_ms,
+                    )
             except Exception as exc:
                 rerank_ms = round((time.perf_counter() - t_rr) * 1000, 2)
                 logger.warning("Rerank (%s) failed or timed out, falling back to coarse order: %s", rerank_id, exc)
@@ -572,6 +769,8 @@ class AlbumRetrievalEngine:
                 )
 
         final_items = candidates[:safe_limit]
+        for item in final_items:
+            item.pop("_time_boost", None)
         total_ms = round((time.perf_counter() - t0) * 1000, 2)
         return {
             "items": final_items,
@@ -579,6 +778,7 @@ class AlbumRetrievalEngine:
             "embedding_used": embedding_used,
             "rerank_used": rerank_used,
             "degraded_reason": degraded_reason,
+            "filtered_out_count": filtered_out_count,
             "coarse_ms": coarse_ms,
             "rerank_ms": rerank_ms,
             "total_ms": total_ms,

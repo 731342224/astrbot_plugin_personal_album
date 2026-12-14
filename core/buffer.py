@@ -14,8 +14,10 @@ from astrbot.api import logger
 
 try:
     from astrbot.api.message_components import Image as AstrImage
+    from astrbot.api.message_components import Reply as AstrReply
 except ImportError:  # pragma: no cover - unit test fallback without astrbot runtime
     AstrImage = None  # type: ignore[assignment]
+    AstrReply = None  # type: ignore[assignment]
 
 from .db import AlbumDB
 from .image_ops import ImageRejectedError, inspect_and_stage_image, safe_unlink
@@ -39,6 +41,39 @@ def _is_image_component(comp: Any) -> bool:
         return True
     comp_type = getattr(comp, "type", None)
     return str(comp_type).lower() == "image"
+
+
+def _is_reply_component(comp: Any) -> bool:
+    if AstrReply is not None and isinstance(comp, AstrReply):
+        return True
+    cls_name = type(comp).__name__
+    if cls_name == "Reply":
+        return True
+    comp_type = getattr(comp, "type", None)
+    return str(comp_type).lower() == "reply"
+
+
+def _collect_image_components(chain: Any) -> list[Any]:
+    """Collect Image components from top-level chain and quoted Reply chains."""
+    collected: list[Any] = []
+    seen_ids: set[int] = set()
+
+    def _walk(nodes: Any, depth: int = 0) -> None:
+        if not nodes or depth > 3:
+            return
+        for comp in nodes:
+            if _is_image_component(comp):
+                cid = id(comp)
+                if cid not in seen_ids:
+                    seen_ids.add(cid)
+                    collected.append(comp)
+            elif _is_reply_component(comp):
+                reply_chain = getattr(comp, "chain", None)
+                if reply_chain:
+                    _walk(reply_chain, depth + 1)
+
+    _walk(chain, 0)
+    return collected
 
 
 def _decode_base64_payload(raw: str) -> bytes:
@@ -91,6 +126,7 @@ class SessionBufferManager:
         self._processed_events: OrderedDict[str, tuple[float, list[int]]] = OrderedDict()
         self._inflight_events: dict[str, asyncio.Future[list[int]]] = {}
         self._slot_lock = asyncio.Lock()
+        self.state_lock = asyncio.Lock()
         self._cleanup_task: asyncio.Task[None] | None = None
 
     def _cfg_int(self, key: str, default: int) -> int:
@@ -124,7 +160,7 @@ class SessionBufferManager:
             val = getattr(comp, attr, None)
             if isinstance(val, str) and val and not val.startswith(("http://", "https://", "base64://")):
                 p = Path(val)
-                if p.is_file():
+                if await asyncio.to_thread(p.is_file):
                     return p, orig_name or p.name
 
         convert_b64 = getattr(comp, "convert_to_base64", None)
@@ -132,7 +168,8 @@ class SessionBufferManager:
             try:
                 b64_str = await convert_b64()
                 if isinstance(b64_str, str) and b64_str.strip():
-                    return _decode_base64_payload(b64_str), orig_name
+                    raw = await asyncio.to_thread(_decode_base64_payload, b64_str)
+                    return raw, orig_name
             except Exception as exc:
                 logger.debug("convert_to_base64 failed: %s", exc)
 
@@ -178,13 +215,14 @@ class SessionBufferManager:
         if not chain:
             return []
 
-        image_comps = [comp for comp in chain if _is_image_component(comp)]
+        image_comps = _collect_image_components(chain)
         if not image_comps:
             return []
 
         session_id = str(getattr(event, "unified_msg_origin", "") or "default")
         user_id = _extract_sender_id(event)
         min_kb = max(0, self._cfg_int("min_image_kb", 10))
+        max_mb = max(0, self._cfg_int("max_image_mb", 20))
         ttl_minutes = max(1, self._cfg_int("temp_ttl_minutes", 30))
 
         assigned_slots: list[int] = []
@@ -198,6 +236,7 @@ class SessionBufferManager:
                     data_dir=self.data_dir,
                     min_image_kb=min_kb,
                     orig_name=orig_name,
+                    max_image_mb=max_mb,
                 )
             except ImageRejectedError as exc:
                 logger.debug("Skipped media in session %s: %s", session_id, exc)
@@ -237,25 +276,39 @@ class SessionBufferManager:
         purged_ids: list[int] = []
 
         for row in expired_buffered:
-            await safe_unlink(self.data_dir, row.get("file_path"))
-            if retention_days <= 0:
-                await safe_unlink(self.data_dir, row.get("thumb_path"))
-                purged_ids.append(int(row["id"]))
-            else:
-                ignore_exp = to_iso(now + timedelta(days=retention_days))
-                await self.db.mark_ignored(int(row["id"]), ignore_exp)
-                ignored_count += 1
+            pid = int(row["id"])
+            async with self.state_lock:
+                current = await self.db.get_photo(pid)
+                if not current or current.get("status") != "buffered":
+                    continue
+                if retention_days <= 0:
+                    await self.db.delete_photos([pid])
+                    await safe_unlink(self.data_dir, current.get("file_path"))
+                    await safe_unlink(self.data_dir, current.get("thumb_path"))
+                    purged_ids.append(pid)
+                else:
+                    ignore_exp = to_iso(now + timedelta(days=retention_days))
+                    changed = await self.db.mark_ignored(pid, ignore_exp)
+                    if changed:
+                        await safe_unlink(self.data_dir, current.get("file_path"))
+                        ignored_count += 1
 
         expired_ignored = await self.db.get_expired_ignored(now_iso)
+        expired_ignored_ids: list[int] = []
         for row in expired_ignored:
-            await safe_unlink(self.data_dir, row.get("file_path"))
-            await safe_unlink(self.data_dir, row.get("thumb_path"))
-            purged_ids.append(int(row["id"]))
+            pid = int(row["id"])
+            async with self.state_lock:
+                current = await self.db.get_photo(pid)
+                if not current or current.get("status") != "ignored":
+                    continue
+                await safe_unlink(self.data_dir, current.get("file_path"))
+                await safe_unlink(self.data_dir, current.get("thumb_path"))
+                expired_ignored_ids.append(pid)
 
-        if purged_ids:
-            await self.db.delete_photos(purged_ids)
+        if expired_ignored_ids:
+            await self.db.delete_photos(expired_ignored_ids)
 
-        return {"ignored": ignored_count, "purged": len(purged_ids)}
+        return {"ignored": ignored_count, "purged": len(purged_ids) + len(expired_ignored_ids)}
 
     def start_cleanup_loop(self, interval_seconds: float = 60.0) -> None:
         """Start the periodic background cleanup loop if not already running."""

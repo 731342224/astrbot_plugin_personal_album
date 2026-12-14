@@ -15,6 +15,7 @@ interface AstrBotBridge {
   onContext?: (cb: (ctx: BridgeContext) => void) => () => void
   apiGet: <T = unknown>(endpoint: string, params?: Record<string, unknown>) => Promise<T>
   apiPost: <T = unknown>(endpoint: string, body?: Record<string, unknown>) => Promise<T>
+  upload?: <T = unknown>(endpoint: string, file: File) => Promise<T>
   download?: (endpoint: string, params?: Record<string, unknown>, filename?: string) => Promise<void>
 }
 
@@ -55,8 +56,9 @@ function applyThemeFromContext(ctx?: BridgeContext): void {
   }
 }
 
-// Local LRU cache for object URLs / data URLs
-const MAX_MEDIA_CACHE = 320
+// Local LRU caches with separate limits for thumbs vs heavy originals
+const MAX_THUMB_CACHE = 320
+const MAX_ORIGINAL_CACHE = 24
 const thumbCache = new Map<number, string>()
 const originalCache = new Map<number, string>()
 const pendingThumbRequests = new Map<number, Promise<string | null>>()
@@ -80,12 +82,12 @@ async function withConcurrencyLimit<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
-function setLru(cache: Map<number, string>, key: number, value: string): void {
+function setLru(cache: Map<number, string>, key: number, value: string, maxItems: number): void {
   if (cache.has(key)) {
     cache.delete(key)
   }
   cache.set(key, value)
-  if (cache.size > MAX_MEDIA_CACHE) {
+  if (cache.size > maxItems) {
     const oldest = cache.keys().next().value
     if (oldest !== undefined) {
       const oldUrl = cache.get(oldest)
@@ -95,6 +97,26 @@ function setLru(cache: Map<number, string>, key: number, value: string): void {
       }
     }
   }
+}
+
+function evictFromCaches(ids: number[]): void {
+  for (const id of ids) {
+    for (const cache of [thumbCache, originalCache]) {
+      const url = cache.get(id)
+      if (url) {
+        cache.delete(id)
+        if (url.startsWith('blob:')) {
+          URL.revokeObjectURL(url)
+        }
+      }
+    }
+  }
+}
+
+function extractFileExt(filePath: string | null | undefined, fallback = '.jpg'): string {
+  if (!filePath) return fallback
+  const match = /\.[a-zA-Z0-9]{2,5}$/.exec(filePath.trim())
+  return match ? match[0].toLowerCase() : fallback
 }
 
 function dataUrlToDisplayUrl(dataUrl: string): string {
@@ -173,6 +195,8 @@ class AlbumClient {
     status: PhotoStatus | 'all'
     session_id?: string
     tag?: string
+    date_from?: string
+    date_to?: string
     q?: string
     page?: number
     page_size?: number
@@ -189,6 +213,13 @@ class AlbumClient {
             .map((t) => t.trim())
             .includes(params.tag!),
         )
+      }
+      if (params.date_from) {
+        filtered = filtered.filter((p) => (p.saved_at || p.created_at) >= params.date_from!)
+      }
+      if (params.date_to) {
+        const end = params.date_to.length === 10 ? `${params.date_to}T23:59:59Z` : params.date_to
+        filtered = filtered.filter((p) => (p.saved_at || p.created_at) <= end)
       }
       if (params.q && params.q.trim()) {
         const needle = params.q.trim().toLowerCase()
@@ -218,6 +249,8 @@ class AlbumClient {
     }
     if (params.session_id) cleanParams.session_id = params.session_id
     if (params.tag) cleanParams.tag = params.tag
+    if (params.date_from) cleanParams.date_from = params.date_from
+    if (params.date_to) cleanParams.date_to = params.date_to
     if (params.q) cleanParams.q = params.q
 
     const res = await this.bridge.apiGet<PhotoListResponse>('photos', cleanParams)
@@ -315,6 +348,7 @@ class AlbumClient {
     if (mockMode || !this.bridge) {
       const idSet = new Set(ids)
       mockPhotos = mockPhotos.filter((p) => !idSet.has(p.id))
+      evictFromCaches(ids)
       return { deleted_count: ids.length, deleted_ids: ids.map((i) => `p_${i}`) }
     }
 
@@ -322,6 +356,57 @@ class AlbumClient {
       'photos/batch_delete',
       { ids },
     )
+    evictFromCaches(ids)
+    return unwrapPayload(res)
+  }
+
+  async uploadPhoto(file: File): Promise<{ item: PhotoItem; deduplicated: boolean }> {
+    if (mockMode || !this.bridge) {
+      const newId = Math.max(100, ...mockPhotos.map((p) => p.id)) + 1
+      const url = URL.createObjectURL(file)
+      MOCK_IMAGES[newId] = url
+      const nowIso = new Date().toISOString()
+      const item: PhotoItem = {
+        id: newId,
+        photo_id: `p_${newId}`,
+        session_id: 'manual:webui',
+        user_id: 'webui',
+        status: 'saved',
+        slot_num: null,
+        sha256: `mock_${newId}_${Date.now()}`,
+        file_path: `photos/2026-12/${file.name}`,
+        thumb_path: `thumbs/${newId}.webp`,
+        width: 1200,
+        height: 900,
+        file_size: file.size,
+        description: '手动上传至私人相册的照片',
+        context: '通过控制面板手动上传',
+        tags: '',
+        source: 'manual',
+        embedding_model: 'text-embedding-3-small',
+        embedding_status: 'ready',
+        created_at: nowIso,
+        saved_at: nowIso,
+        expires_at: null,
+      }
+      mockPhotos = [item, ...mockPhotos]
+      return { item, deduplicated: false }
+    }
+    if (!this.bridge.upload) {
+      throw new Error('Current AstrBot WebUI bridge does not support file upload')
+    }
+    const res = await this.bridge.upload<{ item: PhotoItem; deduplicated: boolean }>(
+      'photos/upload',
+      file,
+    )
+    return unwrapPayload(res)
+  }
+
+  async triggerCleanup(): Promise<{ ignored: number; purged: number }> {
+    if (mockMode || !this.bridge) {
+      return { ignored: 0, purged: 0 }
+    }
+    const res = await this.bridge.apiPost<{ ignored: number; purged: number }>('cleanup', {})
     return unwrapPayload(res)
   }
 
@@ -387,7 +472,7 @@ class AlbumClient {
     const task = withConcurrencyLimit(async () => {
       if (mockMode || !this.bridge) {
         const mockUrl = MOCK_IMAGES[id] ?? null
-        if (mockUrl) setLru(thumbCache, id, mockUrl)
+        if (mockUrl) setLru(thumbCache, id, mockUrl, MAX_THUMB_CACHE)
         return mockUrl
       }
       try {
@@ -397,7 +482,7 @@ class AlbumClient {
         const data = unwrapPayload<{ data_url?: string }>(res)
         if (!data?.data_url) return null
         const objUrl = dataUrlToDisplayUrl(data.data_url)
-        setLru(thumbCache, id, objUrl)
+        setLru(thumbCache, id, objUrl, MAX_THUMB_CACHE)
         return objUrl
       } catch {
         return null
@@ -420,7 +505,7 @@ class AlbumClient {
 
     if (mockMode || !this.bridge) {
       const mockUrl = MOCK_IMAGES[id] ?? null
-      if (mockUrl) setLru(originalCache, id, mockUrl)
+      if (mockUrl) setLru(originalCache, id, mockUrl, MAX_ORIGINAL_CACHE)
       return mockUrl
     }
 
@@ -431,7 +516,7 @@ class AlbumClient {
       const data = unwrapPayload<{ data_url?: string }>(res)
       if (!data?.data_url) return null
       const objUrl = dataUrlToDisplayUrl(data.data_url)
-      setLru(originalCache, id, objUrl)
+      setLru(originalCache, id, objUrl, MAX_ORIGINAL_CACHE)
       return objUrl
     } catch {
       return null
@@ -439,13 +524,14 @@ class AlbumClient {
   }
 
   async downloadOriginal(photo: PhotoItem): Promise<void> {
-    const filename = `${photo.photo_id}.jpg`
+    const ext = extractFileExt(photo.file_path, '.jpg')
+    const filename = `${photo.photo_id}${ext}`
     if (mockMode || !this.bridge) {
       const url = MOCK_IMAGES[photo.id]
       if (!url) return
       const a = document.createElement('a')
       a.href = url
-      a.download = `${photo.photo_id}.svg`
+      a.download = `${photo.photo_id}${url.startsWith('data:image/svg') ? '.svg' : ext}`
       a.click()
       return
     }

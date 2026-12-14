@@ -93,7 +93,7 @@ def _coerce_slot(raw_slot: Any) -> int | None:
     PLUGIN_NAME,
     "hilbe",
     "拟人化无感私人相册插件：主对话链路自主存图、混合检索找图及原生侧边栏管理面板。",
-    "1.0.2",
+    "1.1.0",
     "https://github.com/731342224/astrbot_plugin_personal_album",
 )
 class PersonalAlbumPlugin(Star):
@@ -215,9 +215,9 @@ class PersonalAlbumPlugin(Star):
         """收藏用户发来的有回忆价值的生活照（宠物、美食、风景、自拍、日常切片或用户明示留存的图）。严禁保存报错截图、设置页、二维码或纯工具图。默认静默保存，正常聊天即可，勿汇报“已保存”。
 
         Args:
-            desc(string): 画面主体与细节(35字内)
-            note(string): 发图时的聊天背景或情绪(30字内)
-            tags(string): 2-4个逗号分隔关键词(可选)
+            desc(string): 画面主体、颜色穿着、场景细节与显眼文字(60字内)
+            note(string): 发图时的聊天背景、事件或情绪(40字内)
+            tags(string): 3-5个逗号分隔关键词(可选)
             slot(number): 照片槽位号，默认最新一张(可选)
         """
         await self._ensure_ready()
@@ -227,66 +227,81 @@ class PersonalAlbumPlugin(Star):
         row: dict[str, Any] | None = None
         if parsed_slot is not None:
             row = await self.db.get_buffered_by_slot(session_id, parsed_slot)
-        if row is None:
+            if row is None:
+                return f"槽位 #{parsed_slot} 对应的暂存照片已不存在或已收藏，未保存其他图片。"
+        else:
             row = await self.db.get_latest_buffered(session_id)
-        if row is None:
-            return "当前会话没有待收藏的暂存照片，可能已超时忽略或尚未收到静态照片。"
+            if row is None:
+                return "当前会话没有待收藏的暂存照片，可能已超时忽略或尚未收到静态照片。"
 
         pid = int(row["id"])
-        clean_desc = str(desc or "").strip()[:120] or "日常照片"
-        clean_ctx = str(note or "").strip()[:120] or "日常对话分享"
+        clean_desc = str(desc or "").strip()[:180] or "日常照片"
+        clean_ctx = str(note or "").strip()[:140] or "日常对话分享"
         clean_tags = normalize_tags(tags)
 
-        existing = await self.db.find_saved_by_sha256(session_id, str(row["sha256"]))
-        if existing and int(existing["id"]) != pid:
-            existing_id = int(existing["id"])
-            merged_desc = str(existing.get("description") or "").strip() or clean_desc
-            merged_ctx = str(existing.get("context") or "").strip() or clean_ctx
-            existing_tags = str(existing.get("tags") or "")
-            merged_tags = normalize_tags(f"{existing_tags},{clean_tags}")
-            cfg = self._get_config_dict()
-            should_embed = bool(cfg.get("enable_embedding", True))
-            if (merged_desc != existing.get("description")) or (merged_ctx != existing.get("context")) or (merged_tags != existing.get("tags")):
-                await self.db.update_photo_metadata(
-                    photo_id=existing_id,
-                    description=merged_desc,
-                    context=merged_ctx,
-                    tags=merged_tags,
-                    embedding_status="pending" if should_embed else "none",
+        async with self.buffer.state_lock:
+            current = await self.db.get_photo(pid)
+            if not current or current.get("status") != "buffered":
+                return "该照片已被处理或已超时清理，无法重复保存。"
+
+            existing = await self.db.find_saved_by_sha256(session_id, str(current["sha256"]))
+            if existing and int(existing["id"]) != pid:
+                existing_id = int(existing["id"])
+                merged_desc = str(existing.get("description") or "").strip() or clean_desc
+                merged_ctx = str(existing.get("context") or "").strip() or clean_ctx
+                existing_tags = str(existing.get("tags") or "")
+                merged_tags = normalize_tags(f"{existing_tags},{clean_tags}")
+                cfg = self._get_config_dict()
+                should_embed = bool(cfg.get("enable_embedding", True))
+                if (
+                    (merged_desc != existing.get("description"))
+                    or (merged_ctx != existing.get("context"))
+                    or (merged_tags != existing.get("tags"))
+                ):
+                    await self.db.update_photo_metadata(
+                        photo_id=existing_id,
+                        description=merged_desc,
+                        context=merged_ctx,
+                        tags=merged_tags,
+                        embedding_status="pending" if should_embed else "none",
+                    )
+                    if should_embed:
+                        self.retrieval.schedule_embedding(existing_id)
+
+                await safe_unlink(self.data_dir, current.get("file_path"))
+                await safe_unlink(self.data_dir, current.get("thumb_path"))
+                await self.db.delete_photos([pid])
+                short_id = format_photo_id(existing_id)
+                return f"已收入相册({short_id})。请继续自然聊天，不要刻意提及已保存。"
+
+            rel_temp = current.get("file_path")
+            if not rel_temp or not await file_exists(self.data_dir, str(rel_temp)):
+                return "该照片的临时原图已失效，无法保存。"
+
+            now = utc_now()
+            try:
+                saved_rel = await move_temp_to_saved(
+                    self.data_dir,
+                    str(rel_temp),
+                    str(current["sha256"]),
+                    saved_dt=now,
                 )
-                if should_embed:
-                    self.retrieval.schedule_embedding(existing_id)
+            except FileNotFoundError:
+                return "该照片的临时原图已失效，无法保存。"
 
-            await safe_unlink(self.data_dir, row.get("file_path"))
-            await safe_unlink(self.data_dir, row.get("thumb_path"))
-            await self.db.delete_photos([pid])
-            short_id = format_photo_id(existing_id)
-            return f"已收入相册({short_id})。请继续自然聊天，不要刻意提及已保存。"
+            cfg = self._get_config_dict()
+            emb_status = "pending" if bool(cfg.get("enable_embedding", True)) else "none"
 
-        rel_temp = row.get("file_path")
-        if not rel_temp or not await file_exists(self.data_dir, str(rel_temp)):
-            return "该照片的临时原图已失效，无法保存。"
-
-        now = utc_now()
-        saved_rel = await move_temp_to_saved(
-            self.data_dir,
-            str(rel_temp),
-            str(row["sha256"]),
-            saved_dt=now,
-        )
-        cfg = self._get_config_dict()
-        emb_status = "pending" if bool(cfg.get("enable_embedding", True)) else "none"
-
-        await self.db.mark_saved(
-            photo_id=pid,
-            file_path=saved_rel,
-            description=clean_desc,
-            context=clean_ctx,
-            tags=clean_tags,
-            source="auto",
-            saved_at=to_iso(now),
-            embedding_status=emb_status,
-        )
+            await self.db.mark_saved(
+                photo_id=pid,
+                file_path=saved_rel,
+                description=clean_desc,
+                context=clean_ctx,
+                tags=clean_tags,
+                source="auto",
+                saved_at=to_iso(now),
+                embedding_status=emb_status,
+            )
         if emb_status == "pending":
             self.retrieval.schedule_embedding(pid)
 
@@ -322,10 +337,11 @@ class PersonalAlbumPlugin(Star):
         if not items:
             return "私人相册中暂未找到匹配的照片。"
 
+        tz = self.retrieval.get_timezone(umo=session_id)
         lines: list[str] = []
         for item in items:
             pid = str(item.get("photo_id") or format_photo_id(int(item["id"])))
-            ts = _format_display_time(item.get("saved_at") or item.get("created_at"))
+            ts = _format_display_time(item.get("saved_at") or item.get("created_at"), tz=tz)
             desc = str(item.get("description") or "").replace("\n", " ").strip()
             ctx = str(item.get("context") or "").replace("\n", " ").strip()
             tags = str(item.get("tags") or "").strip()

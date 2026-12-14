@@ -50,6 +50,13 @@ export const PhotoCard: React.FC<PhotoCardProps> = ({
   const [thumbUrl, setThumbUrl] = useState<string | null>(null)
   const [imgLoaded, setImgLoaded] = useState(false)
   const [loadFailed, setLoadFailed] = useState(false)
+  const [, setTick] = useState(0)
+
+  useEffect(() => {
+    if (photo.status !== 'buffered') return
+    const timer = window.setInterval(() => setTick((n) => n + 1), 30000)
+    return () => window.clearInterval(timer)
+  }, [photo.status])
 
   useEffect(() => {
     const el = cardRef.current

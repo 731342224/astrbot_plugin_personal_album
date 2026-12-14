@@ -208,9 +208,13 @@ def _inspect_and_stage_sync(
     data_dir: Path,
     min_image_kb: int,
     orig_name: str = "",
+    max_image_mb: int = 20,
 ) -> StagedImage:
+    max_bytes = max(0, int(max_image_mb)) * 1024 * 1024
     if isinstance(source, (bytes, bytearray)):
         raw_bytes = bytes(source)
+        if max_bytes > 0 and len(raw_bytes) > max_bytes:
+            raise ImageRejectedError(f"Image exceeds max size threshold ({len(raw_bytes)} > {max_bytes} bytes)")
         orig_ext = Path(orig_name).suffix.lower() if orig_name else ""
     else:
         src_path = Path(source)
@@ -219,6 +223,9 @@ def _inspect_and_stage_sync(
         orig_ext = src_path.suffix.lower() or (Path(orig_name).suffix.lower() if orig_name else "")
         if orig_ext in DISALLOWED_EXTENSIONS:
             raise ImageRejectedError(f"Disallowed media extension: {orig_ext}")
+        stat_size = src_path.stat().st_size
+        if max_bytes > 0 and stat_size > max_bytes:
+            raise ImageRejectedError(f"Image exceeds max size threshold ({stat_size} > {max_bytes} bytes)")
         raw_bytes = src_path.read_bytes()
 
     file_size = len(raw_bytes)
@@ -252,6 +259,8 @@ def _inspect_and_stage_sync(
             n_frames = getattr(pil_img, "n_frames", 1)
             if n_frames and n_frames > 1:
                 raise ImageRejectedError(f"Multi-frame animated image skipped (frames={n_frames})")
+            if pil_img.size[0] * pil_img.size[1] > 80_000_000:
+                raise ImageRejectedError(f"Image resolution too large ({pil_img.size[0]}x{pil_img.size[1]})")
             if detected_ext == ".webp":
                 if pil_img.mode in ("RGBA", "LA", "PA"):
                     raise ImageRejectedError(f"Transparent WebP mode skipped ({pil_img.mode})")
@@ -264,6 +273,10 @@ def _inspect_and_stage_sync(
             if pil_img is not None:
                 pil_img.close()
             raise
+        except getattr(Image, "DecompressionBombError", ValueError) as exc:
+            if pil_img is not None:
+                pil_img.close()
+            raise ImageRejectedError(f"Decompression bomb image skipped: {exc}") from exc
         except Exception as exc:
             if pil_img is not None:
                 pil_img.close()
@@ -325,9 +338,17 @@ async def inspect_and_stage_image(
     data_dir: Path,
     min_image_kb: int = 10,
     orig_name: str = "",
+    max_image_mb: int = 20,
 ) -> StagedImage:
     """Validate, hash, stage original in temp/, and generate WebP thumbnail off the loop."""
-    return await asyncio.to_thread(_inspect_and_stage_sync, source, data_dir, min_image_kb, orig_name)
+    return await asyncio.to_thread(
+        _inspect_and_stage_sync,
+        source,
+        data_dir,
+        min_image_kb,
+        orig_name,
+        max_image_mb,
+    )
 
 
 def _move_temp_to_saved_sync(

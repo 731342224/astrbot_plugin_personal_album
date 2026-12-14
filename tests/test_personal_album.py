@@ -58,7 +58,9 @@ from astrbot_plugin_personal_album.core.image_ops import (
 )
 from astrbot_plugin_personal_album.core.retrieval import (
     AlbumRetrievalEngine,
+    _format_display_time,
     pack_embedding,
+    resolve_timezone,
     unpack_embedding,
 )
 from astrbot_plugin_personal_album.core.web_api import AlbumWebAPI
@@ -302,10 +304,14 @@ class FakeEvent:
 
 
 class FakeContext:
-    def __init__(self, emb_provider=None, rerank_provider=None) -> None:
+    def __init__(self, emb_provider=None, rerank_provider=None, timezone_name: str = "Asia/Shanghai") -> None:
         self._emb = emb_provider
         self._rerank = rerank_provider
+        self._tz = timezone_name
         self.registered_routes: dict[str, tuple] = {}
+
+    def get_config(self, umo: str | None = None):
+        return {"timezone": self._tz}
 
     def get_provider_by_id(self, pid: str):
         if self._emb and getattr(self._emb, "id", "") == pid:
@@ -359,18 +365,62 @@ class FakeRerankProvider:
         return scored[:top_n] if top_n else scored
 
 
+class FakeUploadFile:
+    def __init__(self, filename: str, data: bytes) -> None:
+        self.filename = filename
+        self._data = data
+
+    async def read(self) -> bytes:
+        return self._data
+
+
 class FakeWebRuntime:
     def __init__(self) -> None:
-        self.request = SimpleNamespace(method="GET", query={}, json=self._default_json)
+        self.request = SimpleNamespace(
+            method="GET",
+            query={},
+            username="admin",
+            json=self._default_json,
+            form=self._default_form,
+            files=self._default_files,
+        )
 
     async def _default_json(self, default=None):
         return default if default is not None else {}
 
-    def set_request(self, *, method: str = "GET", query: dict | None = None, body=None) -> None:
+    async def _default_form(self):
+        return {}
+
+    async def _default_files(self):
+        return {}
+
+    def set_request(
+        self,
+        *,
+        method: str = "GET",
+        query: dict | None = None,
+        body=None,
+        username: str | None = "admin",
+        form: dict | None = None,
+        files: dict | None = None,
+    ) -> None:
         async def _json(default=None):
             return body if body is not None else (default if default is not None else {})
 
-        self.request = SimpleNamespace(method=method, query=query or {}, json=_json)
+        async def _form():
+            return form or {}
+
+        async def _files():
+            return files or {}
+
+        self.request = SimpleNamespace(
+            method=method,
+            query=query or {},
+            username=username,
+            json=_json,
+            form=_form,
+            files=_files,
+        )
 
     def json_response(self, data, status_code: int = 200):
         return {"status_code": status_code, "json": data}
@@ -674,9 +724,14 @@ class PersonalAlbumTestSuite(unittest.TestCase):
             recent = await engine.search_photos(session_id="s1", query="最近", limit=1)
             self.assertEqual(recent["items"][0]["photo_id"], "p_2")
 
-            # Rerank failure degrades gracefully to coarse ranking
+            # Rerank failure degrades gracefully to coarse ranking (disable cutoff so >1 candidate enters rerank)
             rerank.fail = True
-            degraded = await engine.search_photos(session_id="s1", query="橘猫", limit=5)
+            degraded = await engine.search_photos(
+                session_id="s1",
+                query="橘猫",
+                limit=5,
+                filter_irrelevant=False,
+            )
             self.assertFalse(degraded["rerank_used"])
             self.assertIn("rerank_fallback", degraded["degraded_reason"])
             self.assertEqual(degraded["items"][0]["photo_id"], "p_1")
@@ -757,6 +812,25 @@ class PersonalAlbumTestSuite(unittest.TestCase):
             )
             self.assertIn("p_1", dup_msg)
 
+            # Explicit invalid slot must NOT fall back to saving another photo
+            img2_path = self.tmp_dir / "other.png"
+            img2_path.write_bytes(_make_valid_png(1100, 820))
+            priv_ev_other = FakeEvent(
+                session_id="priv_1",
+                message_id="pm_other",
+                chain=[FakeImageComponent(path=img2_path)],
+                is_private=True,
+            )
+            await plugin.on_message_stage_photos(priv_ev_other)
+            bad_slot_msg = await plugin.save_photo(
+                priv_ev_other,
+                desc="错误槽位测试",
+                note="测试",
+                slot=99,
+            )
+            self.assertIn("槽位 #99", bad_slot_msg)
+            self.assertIsNotNone(await plugin.db.get_buffered_by_slot("priv_1", 3))
+
             await asyncio.sleep(0.05)
 
             # find_photos compact line format
@@ -807,13 +881,18 @@ class PersonalAlbumTestSuite(unittest.TestCase):
                 web_runtime=web_rt,
             )
             api.register_routes()
-            self.assertEqual(len(ctx.registered_routes), 9)
+            self.assertEqual(len(ctx.registered_routes), 11)
 
             # Stage a photo
             src_png = self.tmp_dir / "buf.png"
             src_png.write_bytes(_make_valid_png(1000, 750))
             ev = FakeEvent(message_id="w_1", chain=[FakeImageComponent(path=src_png)])
             await buf.ensure_event_photos_buffered(ev)
+
+            # Unauthorized write returns 401
+            web_rt.set_request(method="POST", username=None, body={"ids": ["p_1"]})
+            unauth_res = await api.batch_delete()
+            self.assertEqual(unauth_res["status_code"], 401)
 
             # GET stats & photos
             web_rt.set_request(method="GET")
@@ -829,6 +908,22 @@ class PersonalAlbumTestSuite(unittest.TestCase):
             prom_res = await api.promote_photo("p_1")
             self.assertEqual(prom_res["json"]["item"]["status"], "saved")
             self.assertEqual(prom_res["json"]["item"]["source"], "manual")
+
+            # POST upload manual photo
+            up_png = _make_valid_png(1200, 800, min_bytes=16000)
+            web_rt.set_request(
+                method="POST",
+                form={"description": "手动上传风景", "tags": "手动,风景"},
+                files={"file": FakeUploadFile("manual_view.png", up_png)},
+            )
+            up_res = await api.upload_photo()
+            self.assertFalse(up_res["json"]["deduplicated"])
+            self.assertEqual(up_res["json"]["item"]["status"], "saved")
+
+            # POST cleanup
+            web_rt.set_request(method="POST")
+            clean_res = await api.trigger_cleanup()
+            self.assertIn("purged", clean_res["json"])
 
             # POST update
             web_rt.set_request(method="POST", body={"description": "夕阳晚霞", "context": "散步", "tags": "晚霞,散步"})
@@ -855,12 +950,96 @@ class PersonalAlbumTestSuite(unittest.TestCase):
             self.assertTrue(Path(orig_file["file_path"]).is_file())
 
             # POST batch_delete
-            web_rt.set_request(method="POST", body={"ids": ["p_1"]})
+            web_rt.set_request(method="POST", body={"ids": ["p_1", "p_2"]})
             del_res = await api.batch_delete()
-            self.assertEqual(del_res["json"]["deleted_count"], 1)
+            self.assertEqual(del_res["json"]["deleted_count"], 2)
             self.assertFalse(Path(orig_file["file_path"]).exists())
 
             await ret.cancel_all()
+            await buf.stop()
+            await db.close()
+
+        _run_async(_run())
+
+    def test_v110_hardening_timezone_reply_cutoff_and_mismatch(self) -> None:
+        async def _run():
+            # 1. Timezone conversion respects AstrBot config (Asia/Shanghai = +8h)
+            ctx = FakeContext(
+                emb_provider=FakeEmbeddingProvider(),
+                rerank_provider=FakeRerankProvider(),
+                timezone_name="Asia/Shanghai",
+            )
+            tz = resolve_timezone(ctx)
+            self.assertEqual(_format_display_time("2026-12-12T06:05:00Z", tz=tz), "2026-12-12 14:05")
+
+            # 2. Max image MB rejection (> 1MB rejected)
+            oversized = b"\x89PNG\r\n\x1a\n" + (b"\x00" * (1100 * 1024))
+            with self.assertRaises(ImageRejectedError):
+                await inspect_and_stage_image(oversized, self.tmp_dir, min_image_kb=1, max_image_mb=1)
+
+            # 3. DB TOCTOU guard: mark_ignored does not overwrite saved photos
+            db = AlbumDB(self.tmp_dir / "album.db")
+            await db.initialize()
+            await db.insert_buffered(
+                session_id="s1",
+                user_id="u1",
+                slot_num=1,
+                sha256="sha1",
+                file_path="temp/1.png",
+                thumb_path="thumbs/1.webp",
+                width=800,
+                height=600,
+                file_size=20000,
+                created_at="2026-12-10T10:00:00Z",
+                expires_at="2026-12-10T10:30:00Z",
+            )
+            await db.mark_saved(
+                photo_id=1,
+                file_path="photos/2026-12/1.png",
+                description="小狗在公园奔跑",
+                context="散步",
+                tags="狗,公园",
+                source="auto",
+                saved_at=to_iso(datetime.now(timezone.utc) - timedelta(days=1)),
+            )
+            self.assertFalse(await db.mark_ignored(1, "2026-12-20T00:00:00Z"))
+            self.assertEqual((await db.get_photo(1))["status"], "saved")
+
+            # 4. Embedding model mismatch count in stats
+            await db.update_embedding(
+                photo_id=1,
+                embedding_blob=pack_embedding([0.1, 0.2, 0.3, 0.4]),
+                embedding_model="old-embedding-model",
+                embedding_status="ready",
+            )
+            stats = await db.get_stats(current_embedding_model="text-embedding-test")
+            self.assertEqual(stats["embedding"]["mismatched"], 1)
+
+            # 5. Quoted Reply image extraction into buffer
+            cfg = {"min_image_kb": 10, "max_image_mb": 20, "temp_ttl_minutes": 30, "ignored_retention_days": 7}
+            buf = SessionBufferManager(db=db, data_dir=self.tmp_dir, config_getter=lambda: cfg)
+            q_png = self.tmp_dir / "quoted.png"
+            q_png.write_bytes(_make_valid_png(900, 700))
+            reply_comp = SimpleNamespace(type="Reply", chain=[FakeImageComponent(path=q_png)])
+            ev_reply = FakeEvent(session_id="s1", message_id="msg_rep_1", chain=[reply_comp])
+            slots = await buf.ensure_event_photos_buffered(ev_reply)
+            self.assertEqual(slots, [2])
+
+            # 6. Irrelevant query cutoff & relative time range ("昨天")
+            engine = AlbumRetrievalEngine(
+                db=db,
+                context=ctx,
+                config_getter=lambda: {"enable_embedding": False, "rerank_provider_id": ""},
+            )
+            empty_res = await engine.search_photos(session_id="s1", query="宇宙飞船火星探测", limit=5)
+            self.assertEqual(len(empty_res["items"]), 0)
+            self.assertGreaterEqual(empty_res["filtered_out_count"], 1)
+
+            yest_res = await engine.search_photos(session_id="s1", query="昨天", limit=5)
+            self.assertEqual(len(yest_res["items"]), 1)
+            self.assertEqual(yest_res["items"][0]["photo_id"], "p_1")
+
+            await engine.cancel_all()
             await buf.stop()
             await db.close()
 

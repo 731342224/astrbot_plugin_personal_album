@@ -1,17 +1,19 @@
 import React, { useEffect, useRef, useState } from 'react'
-import { Database, HardDrive, RefreshCw, Sparkles } from 'lucide-react'
+import { AlertTriangle, Database, Eraser, HardDrive, RefreshCw, Sparkles } from 'lucide-react'
 import { AlbumStats, ReindexState } from '../types'
 
 interface StatusPopoverProps {
   stats: AlbumStats | null
   reindexState: ReindexState | null
   onStartReindex: (force?: boolean) => void
+  onTriggerCleanup: () => void
 }
 
 export const StatusPopover: React.FC<StatusPopoverProps> = ({
   stats,
   reindexState,
   onStartReindex,
+  onTriggerCleanup,
 }) => {
   const [open, setOpen] = useState(false)
   const containerRef = useRef<HTMLDivElement>(null)
@@ -30,6 +32,7 @@ export const StatusPopover: React.FC<StatusPopoverProps> = ({
   const disk = stats?.disk
   const isRunning = Boolean(reindexState?.running)
   const missingCount = (emb?.pending ?? 0) + (emb?.failed ?? 0)
+  const mismatchedCount = emb?.mismatched ?? 0
   const coverage = emb?.coverage_pct ?? 100
 
   return (
@@ -44,7 +47,7 @@ export const StatusPopover: React.FC<StatusPopoverProps> = ({
           className={`w-1.5 h-1.5 rounded-full ${
             isRunning
               ? 'bg-blue-500 animate-pulse'
-              : missingCount > 0
+              : missingCount > 0 || mismatchedCount > 0
                 ? 'bg-amber-500'
                 : 'bg-emerald-500'
           }`}
@@ -93,6 +96,14 @@ export const StatusPopover: React.FC<StatusPopoverProps> = ({
                 有 {missingCount} 张已收藏照片待建立或重试向量索引
               </p>
             )}
+            {mismatchedCount > 0 && (
+              <p className="mt-1.5 flex items-start gap-1 text-[11px] text-amber-500 leading-snug">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <span>
+                  检测到 {mismatchedCount} 张照片使用旧模型索引，建议点右侧「全量」重建向量。
+                </span>
+              </p>
+            )}
           </div>
 
           {/* Disk breakdown */}
@@ -134,11 +145,23 @@ export const StatusPopover: React.FC<StatusPopoverProps> = ({
               disabled={isRunning}
               onClick={() => onStartReindex(true)}
               className="px-2.5 h-8 rounded-lg border border-album-border text-album-muted hover:text-album-text hover:bg-album-elevated disabled:opacity-50 transition-colors"
-              title="强制重建全部已收藏照片的向量"
+              title="强制重建全部已收藏照片的向量（同时刷新时区卡片）"
             >
               全量
             </button>
           </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              onTriggerCleanup()
+              setOpen(false)
+            }}
+            className="mt-2 w-full h-7 rounded-lg border border-album-border text-album-muted hover:text-album-text hover:bg-album-elevated flex items-center justify-center gap-1.5 transition-colors"
+          >
+            <Eraser className="w-3 h-3" />
+            立即清理过期暂存/忽略记录
+          </button>
         </div>
       )}
     </div>

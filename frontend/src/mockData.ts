@@ -201,6 +201,8 @@ export function buildMockStats(photos: PhotoItem[]): AlbumStats {
       failed,
       total_saved: counts.saved,
       coverage_pct: counts.saved > 0 ? Math.round((ready / counts.saved) * 1000) / 10 : 100,
+      current_model: 'text-embedding-3-small',
+      mismatched: 0,
     },
     sessions: Array.from(sessMap.entries()).map(([session_id, s]) => ({
       session_id,
@@ -222,6 +224,7 @@ export function buildMockStats(photos: PhotoItem[]): AlbumStats {
       private_chat_only: true,
       temp_ttl_minutes: 30,
       ignored_retention_days: 7,
+      max_image_mb: 20,
       enable_embedding: true,
       rerank_enabled: true,
       rerank_provider_id: 'vllm_rerank',
