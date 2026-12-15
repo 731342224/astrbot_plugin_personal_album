@@ -83,11 +83,12 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [])
 
-  const counts = stats?.counts ?? { saved: 0, buffered: 0, ignored: 0 }
+  const counts = stats?.counts ?? { saved: 0, buffered: 0, ignored: 0, deleted: 0 }
   const tabs: Array<{ key: PhotoStatus; label: string; count: number }> = [
     { key: 'saved', label: '已收藏', count: counts.saved },
     { key: 'buffered', label: '刚收到·暂存', count: counts.buffered },
     { key: 'ignored', label: '已忽略', count: counts.ignored },
+    { key: 'deleted', label: '回收站', count: counts.deleted ?? 0 },
   ]
 
   const isDark =

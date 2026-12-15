@@ -1,5 +1,5 @@
 import React from 'react'
-import { Clock, EyeOff, Image as ImageIcon, Sparkles } from 'lucide-react'
+import { Clock, EyeOff, Image as ImageIcon, Sparkles, Trash2 } from 'lucide-react'
 import { PhotoStatus } from '../types'
 
 interface EmptyStateProps {
@@ -62,6 +62,11 @@ export const EmptyState: React.FC<EmptyStateProps> = ({
       icon: <EyeOff className="w-5 h-5 text-album-muted" />,
       title: '暂无已忽略记录',
       subtitle: '超过暂存期未被收藏的图片（如截图、二维码）会在此保留极小缩略图供核查。',
+    },
+    deleted: {
+      icon: <Trash2 className="w-5 h-5 text-album-muted" />,
+      title: '回收站是空的',
+      subtitle: '被模型或手动软删除的照片会暂留在这里，支持随时恢复或彻底清除。',
     },
   }
 

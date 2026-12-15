@@ -72,6 +72,12 @@ from .core.web_api import AlbumWebAPI
 
 PLUGIN_NAME = "astrbot_plugin_personal_album"
 
+_STATIC_ALBUM_GUIDE = (
+    "【私人相册】仅用 personal_album 管理私聊生活照（严禁与 send_meme 混淆）。"
+    "收到带槽位标记的生活照时静默 save（写清主体细节/文字与聊天背景），截图/二维码忽略，勿提及已保存；"
+    "翻旧照先 find 再 send，勿暴露编号；补改用 update，仅明确要求时 delete。"
+)
+
 
 def _coerce_slot(raw_slot: Any) -> int | None:
     if raw_slot is None or isinstance(raw_slot, bool):
@@ -93,11 +99,11 @@ def _coerce_slot(raw_slot: Any) -> int | None:
     PLUGIN_NAME,
     "hilbe",
     "拟人化无感私人相册插件：主对话链路自主存图、混合检索找图及原生侧边栏管理面板。",
-    "1.1.0",
+    "1.2.1",
     "https://github.com/731342224/astrbot_plugin_personal_album",
 )
 class PersonalAlbumPlugin(Star):
-    """AstrBot plugin entry providing passive photo buffering, 3 flat LLM tools, and WebUI APIs."""
+    """AstrBot plugin entry providing passive photo buffering, a single polymorphic flat LLM tool, and WebUI APIs."""
 
     def __init__(self, context: Context, config: AstrBotConfig | None = None) -> None:
         super().__init__(context)
@@ -188,9 +194,18 @@ class PersonalAlbumPlugin(Star):
         event: AstrMessageEvent,
         req: ProviderRequest,
     ) -> None:
-        """Append ultra-short slot markers to user prompt only, preserving system prompt cache."""
+        """Inject static album guide into system prompt (when enabled) and slot markers into user prompt."""
         if not self._is_allowed_chat(event):
             return
+        cfg = self._get_config_dict()
+        if bool(cfg.get("auto_inject_guide", True)):
+            cur_sys = str(getattr(req, "system_prompt", "") or "")
+            if _STATIC_ALBUM_GUIDE not in cur_sys and "【私人相册" not in cur_sys:
+                req.system_prompt = (
+                    f"{cur_sys}\n{_STATIC_ALBUM_GUIDE}".strip()
+                    if cur_sys
+                    else _STATIC_ALBUM_GUIDE
+                )
         await self._ensure_ready()
         slots = await self.buffer.ensure_event_photos_buffered(event)
         if not slots:
@@ -203,45 +218,70 @@ class PersonalAlbumPlugin(Star):
             return
         req.prompt = f"{current_prompt}\n{marker}".strip() if current_prompt else marker
 
-    @filter.llm_tool(name="save_photo")
-    async def save_photo(
+    @filter.llm_tool(name="personal_album")
+    async def personal_album(
         self,
         event: AstrMessageEvent,
-        desc: str,
-        note: str,
+        action: str,
+        target: str = "",
+        desc: str = "",
+        note: str = "",
         tags: str = "",
-        slot: int = 0,
     ) -> str:
-        """收藏用户发来的有回忆价值的生活照（宠物、美食、风景、自拍、日常切片或用户明示留存的图）。严禁保存报错截图、设置页、二维码或纯工具图。默认静默保存，正常聊天即可，勿汇报“已保存”。
+        """私人相册：仅处理用户私聊发来的真实生活照片（严禁与表情包 send_meme 混淆，勿向用户暴露内部编号）。
 
         Args:
-            desc(string): 画面主体、颜色穿着、场景细节与显眼文字(60字内)
-            note(string): 发图时的聊天背景、事件或情绪(40字内)
-            tags(string): 3-5个逗号分隔关键词(可选)
-            slot(number): 照片槽位号，默认最新一张(可选)
+            action(string): save(收藏)/find(查找或空查概览)/send(发原图)/update(补改记忆)/delete(用户明确要求时删图)
+            target(string): save填槽位号如"3"(省取最新);find填关键词(空=概览);send/update/delete填编号如"p_12"
+            desc(string): save/update画面细节与文字(60字内)
+            note(string): save/update聊天背景情绪(40字内)，或delete原因
+            tags(string): save/update逗号分隔标签(3-5个)
         """
         await self._ensure_ready()
+        act = str(action or "").strip().lower()
         session_id = str(getattr(event, "unified_msg_origin", "") or "default")
-        parsed_slot = _coerce_slot(slot)
+        clean_target = str(target or "").strip()
 
-        row: dict[str, Any] | None = None
-        if parsed_slot is not None:
-            row = await self.db.get_buffered_by_slot(session_id, parsed_slot)
-            if row is None:
-                return f"槽位 #{parsed_slot} 对应的暂存照片已不存在或已收藏，未保存其他图片。"
-        else:
-            row = await self.db.get_latest_buffered(session_id)
-            if row is None:
-                return "当前会话没有待收藏的暂存照片，可能已超时忽略或尚未收到静态照片。"
+        if act == "save":
+            return await self._tool_save(session_id, clean_target, desc, note, tags)
+        if act in ("find", "overview"):
+            return await self._tool_find(session_id, clean_target, is_overview=(act == "overview"))
+        if act == "send":
+            return await self._tool_send(event, session_id, clean_target)
+        if act == "update":
+            return await self._tool_update(session_id, clean_target, desc, note, tags)
+        if act == "delete":
+            return await self._tool_delete(session_id, clean_target, note)
+        return "不支持的 action，仅允许 save/find/send/update/delete。"
 
-        pid = int(row["id"])
+    async def _tool_save(
+        self,
+        session_id: str,
+        target: str,
+        desc: str,
+        note: str,
+        tags: str,
+    ) -> str:
+        parsed_slot = _coerce_slot(target) if target else None
+        if target and parsed_slot is None:
+            return "槽位格式无效，请传入数字槽位号或留空默认最新一张。"
+
         clean_desc = str(desc or "").strip()[:180] or "日常照片"
         clean_ctx = str(note or "").strip()[:140] or "日常对话分享"
         clean_tags = normalize_tags(tags)
 
         async with self.buffer.state_lock:
-            current = await self.db.get_photo(pid)
-            if not current or current.get("status") != "buffered":
+            if parsed_slot is not None:
+                current = await self.db.get_buffered_by_slot(session_id, parsed_slot)
+                if current is None:
+                    return f"槽位 #{parsed_slot} 对应的暂存照片已不存在或已收藏，未保存其他图片。"
+            else:
+                current = await self.db.get_latest_buffered(session_id)
+                if current is None:
+                    return "当前会话没有待收藏的暂存照片，可能已超时忽略或尚未收到静态照片。"
+
+            pid = int(current["id"])
+            if current.get("status") != "buffered":
                 return "该照片已被处理或已超时清理，无法重复保存。"
 
             existing = await self.db.find_saved_by_sha256(session_id, str(current["sha256"]))
@@ -272,7 +312,7 @@ class PersonalAlbumPlugin(Star):
                 await safe_unlink(self.data_dir, current.get("thumb_path"))
                 await self.db.delete_photos([pid])
                 short_id = format_photo_id(existing_id)
-                return f"已收入相册({short_id})。请继续自然聊天，不要刻意提及已保存。"
+                return f"已收入相册({short_id})，请继续自然聊天且勿暴露编号。"
 
             rel_temp = current.get("file_path")
             if not rel_temp or not await file_exists(self.data_dir, str(rel_temp)):
@@ -291,7 +331,6 @@ class PersonalAlbumPlugin(Star):
 
             cfg = self._get_config_dict()
             emb_status = "pending" if bool(cfg.get("enable_embedding", True)) else "none"
-
             await self.db.mark_saved(
                 photo_id=pid,
                 file_path=saved_rel,
@@ -302,82 +341,130 @@ class PersonalAlbumPlugin(Star):
                 saved_at=to_iso(now),
                 embedding_status=emb_status,
             )
+
         if emb_status == "pending":
             self.retrieval.schedule_embedding(pid)
 
         short_id = format_photo_id(pid)
-        return f"已收入相册({short_id})。请继续自然聊天，不要刻意提及已保存。"
+        return f"已收入相册({short_id})，请继续自然聊天且勿暴露编号。"
 
-    @filter.llm_tool(name="find_photos")
-    async def find_photos(
-        self,
-        event: AstrMessageEvent,
-        query: str,
-        limit: int = 5,
-    ) -> str:
-        """翻阅私人相册查找用户以前发过的照片，返回短ID与记忆摘要。找图发给用户前必须先调用此工具。
-
-        Args:
-            query(string): 画面、事件、时间或情绪关键词（查最近可填"最近"）
-            limit(number): 返回数量，默认5(可选)
-        """
-        await self._ensure_ready()
-        session_id = str(getattr(event, "unified_msg_origin", "") or "default")
-        try:
-            safe_limit = max(1, min(10, int(limit)))
-        except (TypeError, ValueError):
-            safe_limit = 5
-
-        res = await self.retrieval.search_photos(
-            session_id=session_id,
-            query=str(query or "").strip(),
-            limit=safe_limit,
+    async def _tool_find(self, session_id: str, target: str, *, is_overview: bool = False) -> str:
+        overview_match = re.match(r"^(?:最近|最新|概览|overview)?\s*(\d{1,2})\s*张?$", target, re.I)
+        is_recent_overview = (
+            is_overview
+            or target.lower() in {"", "最近", "最新", "概览", "overview", "全部"}
+            or overview_match is not None
         )
-        items = res.get("items") or []
-        if not items:
-            return "私人相册中暂未找到匹配的照片。"
+        if is_recent_overview:
+            limit = 5
+            if overview_match:
+                limit = max(1, min(15, int(overview_match.group(1))))
+            total_saved = await self.db.count_saved_in_session(session_id)
+            if total_saved <= 0:
+                return "私人相册中暂无收藏的照片。"
+            res = await self.retrieval.search_photos(session_id=session_id, query="最近", limit=limit)
+            items = res.get("items") or []
+            header = f"相册共 {total_saved} 张，最近 {len(items)} 张（内部编号勿直接说出）："
+        else:
+            res = await self.retrieval.search_photos(session_id=session_id, query=target, limit=5)
+            items = res.get("items") or []
+            if not items:
+                return "私人相册中暂未找到匹配的照片。"
+            header = ""
 
         tz = self.retrieval.get_timezone(umo=session_id)
-        lines: list[str] = []
+        lines: list[str] = [header] if header else []
         for item in items:
             pid = str(item.get("photo_id") or format_photo_id(int(item["id"])))
             ts = _format_display_time(item.get("saved_at") or item.get("created_at"), tz=tz)
-            desc = str(item.get("description") or "").replace("\n", " ").strip()
-            ctx = str(item.get("context") or "").replace("\n", " ").strip()
-            tags = str(item.get("tags") or "").strip()
-            tag_part = f" [{tags}]" if tags else ""
-            lines.append(f"{pid} | {ts} | {desc} | {ctx}{tag_part}")
+            desc_s = str(item.get("description") or "").replace("\n", " ").strip()
+            ctx_s = str(item.get("context") or "").replace("\n", " ").strip()
+            tags_s = str(item.get("tags") or "").strip()
+            tag_part = f" [{tags_s}]" if tags_s else ""
+            lines.append(f"{pid} | {ts} | {desc_s} | {ctx_s}{tag_part}")
         return "\n".join(lines)
 
-    @filter.llm_tool(name="send_photo")
-    async def send_photo(
-        self,
-        event: AstrMessageEvent,
-        photo_id: str,
-    ) -> str:
-        """将私人相册中对应 photo_id 的原图发送给用户。发送成功后请按人设自然接话，不暴露ID或工具细节。
-
-        Args:
-            photo_id(string): 由 find_photos 返回的短ID（如 p_12）
-        """
-        await self._ensure_ready()
-        pid = parse_photo_id(photo_id)
+    async def _tool_send(self, event: AstrMessageEvent, session_id: str, target: str) -> str:
+        pid = parse_photo_id(target)
         if pid is None:
-            return "无效的照片ID，请先调用 find_photos 获取正确的短ID（如 p_12）。"
+            return "请先用 personal_album(action='find') 获取目标照片编号后再发送原图。"
 
-        session_id = str(getattr(event, "unified_msg_origin", "") or "default")
         row = await self.db.get_photo(pid)
         if not row or row.get("session_id") != session_id or row.get("status") != "saved":
-            return f"未在当前会话的私人相册中找到照片 {format_photo_id(pid)}。"
+            return "未在当前会话的私人相册中找到该照片。"
 
         rel_path = row.get("file_path")
         if not rel_path or not await file_exists(self.data_dir, str(rel_path)):
-            return f"照片 {format_photo_id(pid)} 的原图文件已丢失。"
+            return "该照片的原图文件已丢失。"
 
         abs_path = safe_resolve(self.data_dir, str(rel_path))
         await event.send(MessageChain([Image.fromFileSystem(str(abs_path))]))
         short_id = format_photo_id(pid)
-        return f"原图 {short_id} 已发出。请顺着照片内容用自然口吻接一句话。"
+        return f"原图已发出({short_id})，请顺着照片自然接话且勿暴露编号。"
+
+    async def _tool_update(
+        self,
+        session_id: str,
+        target: str,
+        desc: str,
+        note: str,
+        tags: str,
+    ) -> str:
+        pid = parse_photo_id(target)
+        if pid is None:
+            return "请传入有效的照片编号（如 p_12）再修改记忆。"
+
+        new_desc = str(desc or "").strip()[:180]
+        new_note = str(note or "").strip()[:140]
+        new_tags = normalize_tags(tags)
+        if not new_desc and not new_note and not new_tags:
+            return "未提供需要更新的画面描述、背景或标签。"
+
+        async with self.buffer.state_lock:
+            row = await self.db.get_photo(pid)
+            if not row or row.get("session_id") != session_id or row.get("status") != "saved":
+                return "未在当前会话的私人相册中找到该照片。"
+
+            final_desc = new_desc or str(row.get("description") or "")
+            final_ctx = new_note or str(row.get("context") or "")
+            final_tags = new_tags or str(row.get("tags") or "")
+
+            cfg = self._get_config_dict()
+            should_embed = bool(cfg.get("enable_embedding", True))
+            await self.db.update_photo_metadata(
+                photo_id=pid,
+                description=final_desc,
+                context=final_ctx,
+                tags=final_tags,
+                embedding_status="pending" if should_embed else "none",
+            )
+
+        if should_embed:
+            self.retrieval.schedule_embedding(pid)
+
+        short_id = format_photo_id(pid)
+        return f"已更新记忆({short_id})，请继续自然聊天且勿暴露编号。"
+
+    async def _tool_delete(self, session_id: str, target: str, note: str) -> str:
+        pid = parse_photo_id(target)
+        if pid is None:
+            return "请传入有效的照片编号（如 p_12）后再删除。"
+
+        reason = str(note or "").strip()[:120]
+        async with self.buffer.state_lock:
+            row = await self.db.get_photo(pid)
+            if not row or row.get("session_id") != session_id or row.get("status") != "saved":
+                return "未在当前会话的私人相册中找到该照片。"
+            deleted = await self.db.soft_delete_photo(
+                photo_id=pid,
+                reason=reason,
+                deleted_at=to_iso(utc_now()),
+            )
+        if not deleted:
+            return "该照片已被移除，无需重复操作。"
+
+        short_id = format_photo_id(pid)
+        return f"已移入回收站({short_id})，请自然回应且勿暴露编号。"
 
     async def terminate(self) -> None:
         """Cleanly cancel background tasks and close SQLite resources on unload/reload."""

@@ -169,11 +169,14 @@ export const MOCK_PHOTOS: PhotoItem[] = [
 ]
 
 export function buildMockStats(photos: PhotoItem[]): AlbumStats {
-  const counts = { saved: 0, buffered: 0, ignored: 0 }
+  const counts = { saved: 0, buffered: 0, ignored: 0, deleted: 0 }
   let ready = 0
   let pending = 0
   let failed = 0
-  const sessMap = new Map<string, { saved: number; buffered: number; ignored: number; last: string }>()
+  const sessMap = new Map<
+    string,
+    { saved: number; buffered: number; ignored: number; deleted: number; last: string }
+  >()
   const tagMap = new Map<string, number>()
 
   for (const p of photos) {
@@ -187,7 +190,13 @@ export function buildMockStats(photos: PhotoItem[]): AlbumStats {
         if (clean) tagMap.set(clean, (tagMap.get(clean) ?? 0) + 1)
       }
     }
-    const prev = sessMap.get(p.session_id) ?? { saved: 0, buffered: 0, ignored: 0, last: p.created_at }
+    const prev = sessMap.get(p.session_id) ?? {
+      saved: 0,
+      buffered: 0,
+      ignored: 0,
+      deleted: 0,
+      last: p.created_at,
+    }
     prev[p.status] += 1
     if (p.created_at > prev.last) prev.last = p.created_at
     sessMap.set(p.session_id, prev)

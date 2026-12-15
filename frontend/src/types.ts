@@ -1,4 +1,4 @@
-export type PhotoStatus = 'saved' | 'buffered' | 'ignored'
+export type PhotoStatus = 'saved' | 'buffered' | 'ignored' | 'deleted'
 
 export type EmbeddingStatus = 'none' | 'pending' | 'ready' | 'failed'
 
@@ -32,6 +32,8 @@ export interface PhotoItem {
   created_at: string
   saved_at: string | null
   expires_at: string | null
+  deleted_at?: string | null
+  delete_reason?: string
   scores?: PhotoScores
 }
 
@@ -59,6 +61,7 @@ export interface AlbumStats {
     saved: number
     buffered: number
     ignored: number
+    deleted: number
   }
   embedding: {
     ready: number

@@ -1,7 +1,7 @@
 name: astrbot_plugin_personal_album
 display_name: 私人相册
 desc: 拟人化、无感交互的私人相册插件：主对话链路自主存图、两阶段文本混合检索找图、以及原生侧边栏可视化控制面板。
-version: "1.1.0"
+version: "1.2.1"
 author: hilbe
 repo: "https://github.com/731342224/astrbot_plugin_personal_album"
 

@@ -35,7 +35,9 @@ CREATE TABLE IF NOT EXISTS album_photos (
     embedding_status TEXT DEFAULT 'none',
     created_at TEXT NOT NULL,
     saved_at TEXT,
-    expires_at TEXT
+    expires_at TEXT,
+    deleted_at TEXT,
+    delete_reason TEXT DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_album_session_status
@@ -169,6 +171,14 @@ class AlbumDB:
     def _initialize_sync(self) -> None:
         def _init(conn: sqlite3.Connection) -> None:
             conn.executescript(_SCHEMA_SQL)
+            existing_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(album_photos)").fetchall()
+            }
+            if "deleted_at" not in existing_cols:
+                conn.execute("ALTER TABLE album_photos ADD COLUMN deleted_at TEXT")
+            if "delete_reason" not in existing_cols:
+                conn.execute("ALTER TABLE album_photos ADD COLUMN delete_reason TEXT DEFAULT ''")
             try:
                 conn.executescript(_FTS_SCHEMA_SQL)
                 self._fts_enabled = True
@@ -605,6 +615,97 @@ class AlbumDB:
 
         return self._run_sync(_op)
 
+    async def soft_delete_photo(
+        self,
+        *,
+        photo_id: int,
+        reason: str = "",
+        deleted_at: str,
+    ) -> dict[str, Any] | None:
+        """Soft-delete a saved photo into Recycle Bin ('deleted')."""
+        return await asyncio.to_thread(
+            self._soft_delete_photo_sync,
+            photo_id,
+            reason,
+            deleted_at,
+        )
+
+    def _soft_delete_photo_sync(
+        self,
+        photo_id: int,
+        reason: str,
+        deleted_at: str,
+    ) -> dict[str, Any] | None:
+        def _op(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            cur = conn.execute(
+                """
+                UPDATE album_photos
+                SET status = 'deleted',
+                    deleted_at = ?,
+                    delete_reason = ?
+                WHERE id = ? AND status = 'saved'
+                """,
+                (deleted_at, reason, photo_id),
+            )
+            conn.commit()
+            if not cur.rowcount or cur.rowcount <= 0:
+                return None
+            row = conn.execute("SELECT * FROM album_photos WHERE id = ?", (photo_id,)).fetchone()
+            return _row_to_dict(row)
+
+        return self._run_sync(_op)
+
+    async def restore_photo(
+        self,
+        *,
+        photo_id: int,
+        embedding_status: str = "pending",
+    ) -> dict[str, Any] | None:
+        """Restore a soft-deleted photo back to 'saved'."""
+        return await asyncio.to_thread(
+            self._restore_photo_sync,
+            photo_id,
+            embedding_status,
+        )
+
+    def _restore_photo_sync(self, photo_id: int, embedding_status: str) -> dict[str, Any] | None:
+        def _op(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            cur = conn.execute(
+                """
+                UPDATE album_photos
+                SET status = 'saved',
+                    deleted_at = NULL,
+                    delete_reason = '',
+                    embedding_status = CASE
+                        WHEN embedding IS NOT NULL AND embedding_status = 'ready' THEN 'ready'
+                        ELSE ?
+                    END
+                WHERE id = ? AND status = 'deleted'
+                """,
+                (embedding_status, photo_id),
+            )
+            conn.commit()
+            if not cur.rowcount or cur.rowcount <= 0:
+                return None
+            row = conn.execute("SELECT * FROM album_photos WHERE id = ?", (photo_id,)).fetchone()
+            return _row_to_dict(row)
+
+        return self._run_sync(_op)
+
+    async def count_saved_in_session(self, session_id: str) -> int:
+        """Count total saved photos in a given session."""
+        return await asyncio.to_thread(self._count_saved_in_session_sync, session_id)
+
+    def _count_saved_in_session_sync(self, session_id: str) -> int:
+        def _op(conn: sqlite3.Connection) -> int:
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM album_photos WHERE session_id = ? AND status = 'saved'",
+                (session_id,),
+            ).fetchone()
+            return int(row["cnt"]) if row else 0
+
+        return self._run_sync(_op)
+
     async def delete_photos(self, photo_ids: list[int]) -> list[dict[str, Any]]:
         """Delete photo rows by ID in chunks and return deleted rows."""
         if not photo_ids:
@@ -757,11 +858,12 @@ class AlbumDB:
             safe_size = max(1, min(200, int(page_size)))
             offset = (safe_page - 1) * safe_size
 
-            order_sql = (
-                "ORDER BY COALESCE(saved_at, created_at) DESC, id DESC"
-                if status == "saved"
-                else "ORDER BY created_at DESC, id DESC"
-            )
+            if status == "saved":
+                order_sql = "ORDER BY COALESCE(saved_at, created_at) DESC, id DESC"
+            elif status == "deleted":
+                order_sql = "ORDER BY COALESCE(deleted_at, created_at) DESC, id DESC"
+            else:
+                order_sql = "ORDER BY created_at DESC, id DESC"
             rows = conn.execute(
                 f"""
                 SELECT * FROM album_photos
@@ -835,7 +937,7 @@ class AlbumDB:
             status_rows = conn.execute(
                 "SELECT status, COUNT(*) AS cnt FROM album_photos GROUP BY status"
             ).fetchall()
-            counts = {"saved": 0, "buffered": 0, "ignored": 0}
+            counts = {"saved": 0, "buffered": 0, "ignored": 0, "deleted": 0}
             for row in status_rows:
                 key = str(row["status"])
                 counts[key] = int(row["cnt"])
@@ -859,6 +961,7 @@ class AlbumDB:
                     SUM(CASE WHEN status = 'saved' THEN 1 ELSE 0 END) AS saved_count,
                     SUM(CASE WHEN status = 'buffered' THEN 1 ELSE 0 END) AS buffered_count,
                     SUM(CASE WHEN status = 'ignored' THEN 1 ELSE 0 END) AS ignored_count,
+                    SUM(CASE WHEN status = 'deleted' THEN 1 ELSE 0 END) AS deleted_count,
                     MAX(created_at) AS last_active_at
                 FROM album_photos
                 GROUP BY session_id

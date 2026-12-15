@@ -28,6 +28,7 @@ interface PhotoLightboxProps {
   onNext: () => void
   onClose: () => void
   onPromote: (id: number, payload: { description: string; context: string; tags: string }) => Promise<void>
+  onRestore: (id: number) => Promise<void>
   onSaveMeta: (id: number, payload: { description: string; context: string; tags: string }) => Promise<void>
   onDelete: (id: number) => Promise<void>
   onRetryEmbed: (id: number) => Promise<void>
@@ -55,6 +56,7 @@ export const PhotoLightbox: React.FC<PhotoLightboxProps> = ({
   onNext,
   onClose,
   onPromote,
+  onRestore,
   onSaveMeta,
   onDelete,
   onRetryEmbed,
@@ -189,11 +191,19 @@ export const PhotoLightbox: React.FC<PhotoLightboxProps> = ({
             text: `缓冲暂存中 · 槽位 #${photo.slot_num ?? '-'}`,
             tone: 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/20',
           }
-        : {
-            icon: <EyeOff className="w-3.5 h-3.5 text-album-muted" />,
-            text: '模型已忽略（仅保留缩略图供核查）',
-            tone: 'bg-album-elevated text-album-muted border-album-border',
-          }
+        : photo.status === 'deleted'
+          ? {
+              icon: <Trash2 className="w-3.5 h-3.5 text-red-500" />,
+              text: photo.delete_reason
+                ? `回收站 · 原因：${photo.delete_reason}`
+                : '已移入回收站（可一键恢复至相册）',
+              tone: 'bg-red-500/10 text-red-600 dark:text-red-400 border-red-500/20',
+            }
+          : {
+              icon: <EyeOff className="w-3.5 h-3.5 text-album-muted" />,
+              text: '模型已忽略（仅保留缩略图供核查）',
+              tone: 'bg-album-elevated text-album-muted border-album-border',
+            }
 
   return (
     <div
@@ -504,6 +514,18 @@ export const PhotoLightbox: React.FC<PhotoLightboxProps> = ({
               >
                 <Plus className="w-3.5 h-3.5" />
                 收入私人相册
+              </button>
+            )}
+
+            {photo.status === 'deleted' && (
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => onRestore(photo.id)}
+                className="flex-1 h-8 rounded-lg bg-emerald-600 text-white text-xs font-medium flex items-center justify-center gap-1.5 hover:opacity-90 disabled:opacity-50"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                恢复至相册
               </button>
             )}
 

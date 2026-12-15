@@ -64,7 +64,11 @@ from astrbot_plugin_personal_album.core.retrieval import (
     unpack_embedding,
 )
 from astrbot_plugin_personal_album.core.web_api import AlbumWebAPI
-from astrbot_plugin_personal_album.main import PersonalAlbumPlugin, _coerce_slot
+from astrbot_plugin_personal_album.main import (
+    _STATIC_ALBUM_GUIDE,
+    PersonalAlbumPlugin,
+    _coerce_slot,
+)
 
 
 async def _inline_to_thread(fn, *args, **kwargs):
@@ -463,29 +467,31 @@ class PersonalAlbumTestSuite(unittest.TestCase):
         supported_types = {"string", "number", "boolean", "object", "array"}
         reserved_names = {"context", "handler", "method_name", "tool"}
         arg_line_re = re.compile(r"^\s*(\w+)\(([^)]+)\)\s*:")
-        for method_name in ("save_photo", "find_photos", "send_photo"):
-            method = getattr(PersonalAlbumPlugin, method_name)
-            sig_params = set(inspect.signature(method).parameters.keys())
-            self.assertFalse(
-                sig_params & reserved_names,
-                f"{method_name} signature contains AstrBot reserved parameter(s): {sig_params & reserved_names}",
-            )
-            doc = method.__doc__ or ""
-            in_args = False
-            found_args = 0
-            for line in doc.splitlines():
-                if line.strip() == "Args:":
-                    in_args = True
-                    continue
-                if in_args:
-                    m = arg_line_re.match(line)
-                    if m:
-                        found_args += 1
-                        arg_name = m.group(1).strip()
-                        arg_type = m.group(2).strip()
-                        self.assertNotIn(arg_name, reserved_names)
-                        self.assertIn(arg_type, supported_types)
-            self.assertGreater(found_args, 0)
+        for removed in ("save_photo", "find_photos", "send_photo"):
+            self.assertFalse(hasattr(PersonalAlbumPlugin, removed))
+        method = getattr(PersonalAlbumPlugin, "personal_album")
+        sig_params = set(inspect.signature(method).parameters.keys())
+        self.assertEqual(sig_params, {"self", "event", "action", "target", "desc", "note", "tags"})
+        self.assertFalse(
+            sig_params & reserved_names,
+            f"personal_album signature contains AstrBot reserved parameter(s): {sig_params & reserved_names}",
+        )
+        doc = method.__doc__ or ""
+        in_args = False
+        found_args = 0
+        for line in doc.splitlines():
+            if line.strip() == "Args:":
+                in_args = True
+                continue
+            if in_args:
+                m = arg_line_re.match(line)
+                if m:
+                    found_args += 1
+                    arg_name = m.group(1).strip()
+                    arg_type = m.group(2).strip()
+                    self.assertNotIn(arg_name, reserved_names)
+                    self.assertIn(arg_type, supported_types)
+        self.assertEqual(found_args, 5)
 
         self.assertEqual(_coerce_slot(2.0), 2)
         self.assertEqual(_coerce_slot("#3"), 3)
@@ -772,7 +778,22 @@ class PersonalAlbumTestSuite(unittest.TestCase):
             self.assertEqual(grp_req.prompt, "看看图")
             self.assertEqual(grp_req.system_prompt, "SYSTEM_CONST")
 
-            # Private chat photo injection must NOT touch system_prompt and must not duplicate
+            # Text-only private chat with default auto_inject_guide=True injects static guide once and leaves prompt untouched
+            text_ev = FakeEvent(session_id="priv_1", message_id="pm_0", chain=[], is_private=True)
+            text_req = SimpleNamespace(prompt="晚安", system_prompt="SYSTEM_CONST")
+            await plugin.on_llm_request_inject_slots(text_ev, text_req)
+            await plugin.on_llm_request_inject_slots(text_ev, text_req)
+            self.assertEqual(text_req.prompt, "晚安")
+            self.assertEqual(text_req.system_prompt.count(_STATIC_ALBUM_GUIDE), 1)
+            self.assertTrue(text_req.system_prompt.startswith("SYSTEM_CONST\n"))
+
+            # If persona already defines 【私人相册...】, auto-injection skips to avoid duplicates
+            manual_req = SimpleNamespace(prompt="你好", system_prompt="SYSTEM_CONST\n【私人相册习惯】自定义规则")
+            await plugin.on_llm_request_inject_slots(text_ev, manual_req)
+            self.assertNotIn(_STATIC_ALBUM_GUIDE, manual_req.system_prompt)
+            self.assertEqual(manual_req.system_prompt.count("【私人相册"), 1)
+
+            # Private chat photo injection injects static guide into system_prompt once and slot marker only into prompt
             priv_ev = FakeEvent(
                 session_id="priv_1",
                 message_id="pm_1",
@@ -783,19 +804,29 @@ class PersonalAlbumTestSuite(unittest.TestCase):
             req = SimpleNamespace(prompt="今天拍的小猫", system_prompt="SYSTEM_CONST")
             await plugin.on_llm_request_inject_slots(priv_ev, req)
             await plugin.on_llm_request_inject_slots(priv_ev, req)
-            self.assertEqual(req.system_prompt, "SYSTEM_CONST")
+            self.assertEqual(req.system_prompt.count(_STATIC_ALBUM_GUIDE), 1)
+            self.assertNotIn("[新收到照片槽位:#1]", req.system_prompt)
             self.assertEqual(req.prompt.count("[新收到照片槽位:#1]"), 1)
 
-            # save_photo with omitted slot saves latest buffered photo
-            save_msg = await plugin.save_photo(
+            # When auto_inject_guide=False, system_prompt stays untouched while prompt still gets slot marker
+            cfg["auto_inject_guide"] = False
+            req_disabled = SimpleNamespace(prompt="再发一张", system_prompt="SYSTEM_CONST")
+            await plugin.on_llm_request_inject_slots(priv_ev, req_disabled)
+            self.assertEqual(req_disabled.system_prompt, "SYSTEM_CONST")
+            self.assertIn("[新收到照片槽位:#1]", req_disabled.prompt)
+            cfg["auto_inject_guide"] = True
+
+            # personal_album(action='save') with omitted target saves latest buffered photo
+            save_msg = await plugin.personal_album(
                 priv_ev,
+                action="save",
                 desc="一只小猫在晒太阳",
                 note="午休闲聊",
                 tags="猫,日常",
             )
             self.assertIn("p_1", save_msg)
 
-            # Duplicate photo in same session deduplicates to p_1
+            # Duplicate photo in same session deduplicates to p_1 (also supports '#2' format)
             priv_ev_dup = FakeEvent(
                 session_id="priv_1",
                 message_id="pm_2",
@@ -803,12 +834,13 @@ class PersonalAlbumTestSuite(unittest.TestCase):
                 is_private=True,
             )
             await plugin.on_message_stage_photos(priv_ev_dup)
-            dup_msg = await plugin.save_photo(
+            dup_msg = await plugin.personal_album(
                 priv_ev_dup,
+                action="save",
+                target="#2",
                 desc="还是那只小猫",
                 note="又发了一次",
                 tags="晒太阳",
-                slot=2,
             )
             self.assertIn("p_1", dup_msg)
 
@@ -822,30 +854,69 @@ class PersonalAlbumTestSuite(unittest.TestCase):
                 is_private=True,
             )
             await plugin.on_message_stage_photos(priv_ev_other)
-            bad_slot_msg = await plugin.save_photo(
+            bad_slot_msg = await plugin.personal_album(
                 priv_ev_other,
+                action="save",
+                target="99",
                 desc="错误槽位测试",
                 note="测试",
-                slot=99,
             )
             self.assertIn("槽位 #99", bad_slot_msg)
             self.assertIsNotNone(await plugin.db.get_buffered_by_slot("priv_1", 3))
 
+            # Save explicit slot "3"
+            save3_msg = await plugin.personal_album(
+                priv_ev_other,
+                action="save",
+                target="3",
+                desc="傍晚阳台的日落",
+                note="散步回家",
+                tags="风景,日落",
+            )
+            self.assertIn("p_3", save3_msg)
+
             await asyncio.sleep(0.05)
 
-            # find_photos compact line format
-            found_text = await plugin.find_photos(priv_ev, query="小猫", limit=5)
+            # personal_album(action='find') empty target / overview returns count + summary
+            overview_text = await plugin.personal_album(priv_ev, action="find", target="")
+            self.assertIn("相册共 2 张", overview_text)
+            self.assertIn("p_1 |", overview_text)
+
+            alias_text = await plugin.personal_album(priv_ev, action="overview", target="1")
+            self.assertIn("最近 1 张", alias_text)
+
+            # personal_album(action='find') semantic query
+            found_text = await plugin.personal_album(priv_ev, action="find", target="小猫")
             self.assertIn("p_1 |", found_text)
             self.assertIn("一只小猫在晒太阳", found_text)
 
-            # send_photo verifies session isolation and sends Image.fromFileSystem
+            # personal_album(action='update') updates only non-empty fields & triggers re-embedding
+            upd_msg = await plugin.personal_album(priv_ev, action="update", target="p_1", note="周末阳台午休")
+            self.assertIn("已更新记忆(p_1)", upd_msg)
+            p1_after = await plugin.db.get_photo(1)
+            self.assertEqual(p1_after["description"], "一只小猫在晒太阳")
+            self.assertEqual(p1_after["context"], "周末阳台午休")
+
+            # personal_album(action='send') verifies session isolation and sends Image.fromFileSystem
             other_ev = FakeEvent(session_id="priv_2", message_id="pm_3", is_private=True)
-            denied = await plugin.send_photo(other_ev, "p_1")
+            denied = await plugin.personal_album(other_ev, action="send", target="p_1")
             self.assertIn("未在当前会话", denied)
 
-            sent_msg = await plugin.send_photo(priv_ev, "p_1")
-            self.assertIn("原图 p_1 已发出", sent_msg)
+            sent_msg = await plugin.personal_album(priv_ev, action="send", target="p_1")
+            self.assertIn("原图已发出(p_1)", sent_msg)
             self.assertEqual(len(priv_ev.sent_chains), 1)
+
+            # personal_album(action='delete') soft-deletes into Recycle Bin and excludes from find/send
+            del_msg = await plugin.personal_album(priv_ev, action="delete", target="p_3", note="重复的风景照")
+            self.assertIn("已移入回收站(p_3)", del_msg)
+            p3_row = await plugin.db.get_photo(3)
+            self.assertEqual(p3_row["status"], "deleted")
+            self.assertEqual(p3_row["delete_reason"], "重复的风景照")
+            self.assertIn("未在当前会话", await plugin.personal_album(priv_ev, action="send", target="p_3"))
+
+            # Invalid action returns explicit guidance
+            bad_act = await plugin.personal_album(priv_ev, action="drop_all")
+            self.assertIn("save/find/send/update/delete", bad_act)
 
             await plugin.terminate()
 
@@ -881,7 +952,7 @@ class PersonalAlbumTestSuite(unittest.TestCase):
                 web_runtime=web_rt,
             )
             api.register_routes()
-            self.assertEqual(len(ctx.registered_routes), 11)
+            self.assertEqual(len(ctx.registered_routes), 12)
 
             # Stage a photo
             src_png = self.tmp_dir / "buf.png"
@@ -948,6 +1019,17 @@ class PersonalAlbumTestSuite(unittest.TestCase):
             web_rt.set_request(method="GET", query={})
             orig_file = await api.get_original_media("p_1")
             self.assertTrue(Path(orig_file["file_path"]).is_file())
+
+            # Soft delete -> Recycle Bin query -> Restore endpoint
+            await db.soft_delete_photo(photo_id=2, reason="误删测试", deleted_at="2026-12-15T12:00:00Z")
+            web_rt.set_request(method="GET", query={"status": "deleted"})
+            del_list = await api.list_photos()
+            self.assertEqual(del_list["json"]["total"], 1)
+            self.assertEqual(del_list["json"]["items"][0]["delete_reason"], "误删测试")
+
+            web_rt.set_request(method="POST")
+            rest_res = await api.restore_photo("p_2")
+            self.assertEqual(rest_res["json"]["item"]["status"], "saved")
 
             # POST batch_delete
             web_rt.set_request(method="POST", body={"ids": ["p_1", "p_2"]})

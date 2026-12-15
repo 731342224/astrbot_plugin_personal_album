@@ -137,6 +137,7 @@ class AlbumWebAPI:
             (f"{prefix}/photos/search_debug", self.search_debug, ["POST"], "Debug hybrid photo retrieval"),
             (f"{prefix}/photos/upload", self.upload_photo, ["POST"], "Manually upload photo into album"),
             (f"{prefix}/photos/<photo_id>/promote", self.promote_photo, ["POST"], "Promote buffered photo to saved"),
+            (f"{prefix}/photos/<photo_id>/restore", self.restore_photo, ["POST"], "Restore soft-deleted photo"),
             (f"{prefix}/photos/<photo_id>/update", self.update_photo, ["POST"], "Update photo description/context/tags"),
             (f"{prefix}/photos/batch_delete", self.batch_delete, ["POST"], "Batch delete photos"),
             (f"{prefix}/reindex", self.reindex, ["GET", "POST"], "Rebuild missing embeddings or poll status"),
@@ -156,6 +157,7 @@ class AlbumWebAPI:
         stats["disk"] = disk
         stats["config"] = {
             "private_chat_only": bool(cfg.get("private_chat_only", True)),
+            "auto_inject_guide": bool(cfg.get("auto_inject_guide", True)),
             "temp_ttl_minutes": _safe_int(cfg.get("temp_ttl_minutes", 30), 30),
             "ignored_retention_days": _safe_int(cfg.get("ignored_retention_days", 7), 7),
             "max_image_mb": _safe_int(cfg.get("max_image_mb", 20), 20),
@@ -171,7 +173,7 @@ class AlbumWebAPI:
         req = self._req()
         qobj = getattr(req, "query", {}) or {}
         status = str(qobj.get("status", "saved") or "saved")
-        if status not in ("saved", "buffered", "ignored", "all"):
+        if status not in ("saved", "buffered", "ignored", "deleted", "all"):
             return self._error("Invalid status filter", status_code=400)
 
         session_id = str(qobj.get("session_id", "") or "").strip() or None
@@ -287,6 +289,39 @@ class AlbumWebAPI:
         if emb_status == "pending":
             self.retrieval.schedule_embedding(pid)
         return self._json({"item": updated, "deduplicated": False})
+
+    async def restore_photo(self, photo_id: str) -> Any:
+        await self._ensure_ready()
+        auth_err = self._check_write_auth()
+        if auth_err is not None:
+            return auth_err
+
+        pid = parse_photo_id(photo_id)
+        if pid is None:
+            return self._error("Invalid photo_id", status_code=400)
+
+        async with self.buffer.state_lock:
+            row = await self.db.get_photo(pid)
+            if not row:
+                return self._error("Photo not found", status_code=404)
+            if row.get("status") == "saved":
+                return self._json({"item": row})
+            if row.get("status") != "deleted":
+                return self._error("Only deleted photos can be restored", status_code=400)
+
+            rel_file = row.get("file_path")
+            if not rel_file or not await file_exists(self.data_dir, str(rel_file)):
+                return self._error("Original photo file is missing on disk", status_code=404)
+
+            cfg = self._get_config() or {}
+            emb_status = "pending" if bool(cfg.get("enable_embedding", True)) else "none"
+            restored = await self.db.restore_photo(photo_id=pid, embedding_status=emb_status)
+            if not restored:
+                return self._error("Photo could not be restored", status_code=409)
+
+        if restored.get("embedding_status") == "pending":
+            self.retrieval.schedule_embedding(pid)
+        return self._json({"item": restored})
 
     async def update_photo(self, photo_id: str) -> Any:
         await self._ensure_ready()

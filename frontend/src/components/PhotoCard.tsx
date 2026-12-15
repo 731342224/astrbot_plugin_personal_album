@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react'
-import { Check, Clock, Plus, Sparkles } from 'lucide-react'
+import { Check, Clock, Plus, RotateCcw, Sparkles } from 'lucide-react'
 import { albumClient } from '../bridge'
 import { PhotoItem } from '../types'
 
@@ -10,6 +10,7 @@ interface PhotoCardProps {
   onToggleSelect: (id: number) => void
   onOpen: (photo: PhotoItem) => void
   onQuickPromote?: (id: number) => void
+  onQuickRestore?: (id: number) => void
   showScores?: boolean
 }
 
@@ -43,6 +44,7 @@ export const PhotoCard: React.FC<PhotoCardProps> = ({
   onToggleSelect,
   onOpen,
   onQuickPromote,
+  onQuickRestore,
   showScores = false,
 }) => {
   const cardRef = useRef<HTMLDivElement>(null)
@@ -154,6 +156,11 @@ export const PhotoCard: React.FC<PhotoCardProps> = ({
             已忽略
           </span>
         )}
+        {photo.status === 'deleted' && (
+          <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-red-500/85 text-white text-[10px] font-medium backdrop-blur-sm">
+            回收站
+          </span>
+        )}
         {needsEmbeddingBadge && (
           <span
             className={`w-2 h-2 rounded-full ring-2 ring-white/80 ${
@@ -194,6 +201,20 @@ export const PhotoCard: React.FC<PhotoCardProps> = ({
               >
                 <Plus className="w-3 h-3" />
                 <span>收入相册</span>
+              </button>
+            )}
+            {photo.status === 'deleted' && onQuickRestore && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  onQuickRestore(photo.id)
+                }}
+                className="opacity-0 group-hover:opacity-100 transition-opacity inline-flex items-center gap-1 px-2 py-1 rounded-full bg-black/65 hover:bg-emerald-600 text-white text-[11px] font-medium backdrop-blur-sm"
+                title="恢复至私人相册"
+              >
+                <RotateCcw className="w-3 h-3" />
+                <span>恢复</span>
               </button>
             )}
             <button

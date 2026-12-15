@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react'
-import { CheckCircle2, Trash2, X } from 'lucide-react'
+import { CheckCircle2, RotateCcw, Trash2, X } from 'lucide-react'
 import { PhotoStatus } from '../types'
 
 interface FloatingActionBarProps {
@@ -7,6 +7,7 @@ interface FloatingActionBarProps {
   activeStatus: PhotoStatus
   busy: boolean
   onBatchPromote: () => void
+  onBatchRestore: () => void
   onBatchDelete: () => void
   onCancel: () => void
 }
@@ -16,6 +17,7 @@ export const FloatingActionBar: React.FC<FloatingActionBarProps> = ({
   activeStatus,
   busy,
   onBatchPromote,
+  onBatchRestore,
   onBatchDelete,
   onCancel,
 }) => {
@@ -47,6 +49,18 @@ export const FloatingActionBar: React.FC<FloatingActionBarProps> = ({
           </button>
         )}
 
+        {activeStatus === 'deleted' && !confirmDelete && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={onBatchRestore}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-emerald-600 text-white font-medium hover:opacity-90 disabled:opacity-50 transition-opacity"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            批量恢复
+          </button>
+        )}
+
         {confirmDelete ? (
           <>
             <button
@@ -75,7 +89,7 @@ export const FloatingActionBar: React.FC<FloatingActionBarProps> = ({
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-red-500/10 text-red-500 font-medium hover:bg-red-500/20 disabled:opacity-50 transition-colors"
           >
             <Trash2 className="w-3.5 h-3.5" />
-            批量删除
+            {activeStatus === 'deleted' ? '彻底删除' : '批量删除'}
           </button>
         )}
 

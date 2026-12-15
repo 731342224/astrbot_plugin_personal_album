@@ -210,6 +210,34 @@ export const App: React.FC = () => {
     }
   }
 
+  const handleQuickRestore = async (id: number) => {
+    try {
+      await albumClient.restorePhoto(id)
+      showToast('已恢复至私人相册')
+      await Promise.all([fetchStats(), fetchPhotos(1, false)])
+    } catch {
+      showToast('恢复失败')
+    }
+  }
+
+  const handleBatchRestore = async () => {
+    if (selectedIds.size === 0) return
+    setBatchBusy(true)
+    try {
+      for (const id of selectedIds) {
+        await albumClient.restorePhoto(id)
+      }
+      showToast(`已恢复 ${selectedIds.size} 张照片至相册`)
+      setSelectedIds(new Set())
+      setSelectionMode(false)
+      await Promise.all([fetchStats(), fetchPhotos(1, false)])
+    } catch {
+      showToast('部分照片恢复失败')
+    } finally {
+      setBatchBusy(false)
+    }
+  }
+
   const handleBatchPromote = async () => {
     if (selectedIds.size === 0) return
     setBatchBusy(true)
@@ -250,6 +278,13 @@ export const App: React.FC = () => {
   ) => {
     const res = await albumClient.promotePhoto(id, payload)
     showToast(res.deduplicated ? '相册已有同图，已合并' : '已收入私人相册')
+    setLightboxPhoto(null)
+    await Promise.all([fetchStats(), fetchPhotos(1, false)])
+  }
+
+  const handleLightboxRestore = async (id: number) => {
+    await albumClient.restorePhoto(id)
+    showToast('已恢复至私人相册')
     setLightboxPhoto(null)
     await Promise.all([fetchStats(), fetchPhotos(1, false)])
   }
@@ -375,6 +410,7 @@ export const App: React.FC = () => {
         onToggleSelect={handleToggleSelect}
         onOpenPhoto={setLightboxPhoto}
         onQuickPromote={handleQuickPromote}
+        onQuickRestore={handleQuickRestore}
         onResetFilters={() => {
           setSearchQuery('')
           setDebouncedQuery('')
@@ -398,6 +434,7 @@ export const App: React.FC = () => {
         activeStatus={activeStatus}
         busy={batchBusy}
         onBatchPromote={handleBatchPromote}
+        onBatchRestore={handleBatchRestore}
         onBatchDelete={handleBatchDelete}
         onCancel={() => {
           setSelectedIds(new Set())
@@ -419,6 +456,7 @@ export const App: React.FC = () => {
         }}
         onClose={() => setLightboxPhoto(null)}
         onPromote={handleLightboxPromote}
+        onRestore={handleLightboxRestore}
         onSaveMeta={handleLightboxSaveMeta}
         onDelete={handleLightboxDelete}
         onRetryEmbed={handleRetryEmbed}

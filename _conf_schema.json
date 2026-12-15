@@ -5,6 +5,12 @@
     "hint": "开启后仅监听和收藏私聊中的照片，避免群聊图片刷屏污染相册（推荐开启）。",
     "default": true
   },
+  "auto_inject_guide": {
+    "description": "自动静态注入相册使用引导",
+    "type": "bool",
+    "hint": "默认开启：插件会自动向系统提示词追加固定精简规则，无需手动修改机器人人设即可开箱即用，且文本静态不变不破坏前缀缓存。若希望在人设中自定义措辞，可关闭此开关。",
+    "default": true
+  },
   "temp_ttl_minutes": {
     "description": "临时缓冲保留时长（分钟）",
     "type": "int",

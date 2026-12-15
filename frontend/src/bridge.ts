@@ -326,6 +326,20 @@ class AlbumClient {
     return unwrapPayload(res)
   }
 
+  async restorePhoto(id: number): Promise<{ item: PhotoItem }> {
+    if (mockMode || !this.bridge) {
+      const target = mockPhotos.find((p) => p.id === id)
+      if (!target) throw new Error('Photo not found')
+      target.status = 'saved'
+      target.deleted_at = null
+      target.delete_reason = ''
+      return { item: { ...target } }
+    }
+
+    const res = await this.bridge.apiPost<{ item: PhotoItem }>(`photos/${id}/restore`, {})
+    return unwrapPayload(res)
+  }
+
   async updatePhoto(
     id: number,
     payload: { description: string; context: string; tags: string },

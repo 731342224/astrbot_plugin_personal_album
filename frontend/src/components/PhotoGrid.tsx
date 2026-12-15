@@ -14,6 +14,7 @@ interface PhotoGridProps {
   onToggleSelect: (id: number) => void
   onOpenPhoto: (photo: PhotoItem) => void
   onQuickPromote: (id: number) => void
+  onQuickRestore: (id: number) => void
   onResetFilters: () => void
   hasMore: boolean
   onLoadMore: () => void
@@ -40,6 +41,7 @@ export const PhotoGrid: React.FC<PhotoGridProps> = ({
   onToggleSelect,
   onOpenPhoto,
   onQuickPromote,
+  onQuickRestore,
   onResetFilters,
   hasMore,
   onLoadMore,
@@ -174,6 +176,7 @@ export const PhotoGrid: React.FC<PhotoGridProps> = ({
                     onToggleSelect={onToggleSelect}
                     onOpen={onOpenPhoto}
                     onQuickPromote={onQuickPromote}
+                    onQuickRestore={onQuickRestore}
                   />
                 ))}
               </div>
