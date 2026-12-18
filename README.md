@@ -4,7 +4,7 @@
 
 ## 核心特性
 
-1. **主对话链路自主决策**：不额外发起后台视觉请求，直接复用主对话的视觉输入、上下文和人设；仅在用户消息末尾注入极短槽位标记（如 `[新收到照片槽位:#3]`），保护 DeepSeek 等模型的前缀缓存（Prefix Cache）。
+1. **主对话链路自主决策**：不额外发起后台视觉请求，直接复用主对话的视觉输入、上下文和人设；**绝不修改 `System` 提示词**，仅在收到照片当轮通过官方 `extra_user_content_parts`（`mark_as_temp()` 临时 Extra 块）注入极短槽位标记与存图提醒，0 破缓存风险且不污染聊天历史。
 2. **极简单一多态工具 `personal_album`**：将全部相册操作合并为 1 个全扁平 `string` 工具（`save` / `find` / `send` / `update` / `delete`），工具 Schema 总开销仅约 145 Tokens，针对 `DeepSeek-V4.1-Flash-1214` 等轻量高速模型做强容错与并行调用锁保护。
 3. **四态生命周期 + 回收站保护**：`buffered`（暂存等待决策）→ `saved`（收入相册永久保留）/ `ignored`（过期仅留缩略图供核查）/ `deleted`（软删除进回收站，支持面板随时恢复或彻底清除）。
 4. **两阶段文本混合检索**：关键词/FTS + 文本 Embedding 粗排 + Rerank（如 `vllm_rerank`）精排，支持相对时间词（昨天/上周/上个月）与 AstrBot 时区自动对齐，超时自动降级。
@@ -28,7 +28,7 @@
 在 AstrBot WebUI 插件配置页中可直接可视化设置：
 
 - **仅在私聊中启用私人相册**（`private_chat_only`，默认开启）
-- **自动静态注入相册使用引导**（`auto_inject_guide`，默认开启，免手动改人设，且固定文本不影响前缀缓存）
+- **发图轮自动注入存图引导（Extra 临时块）**（`auto_inject_guide`，默认开启，通过末尾 `extra_user_content_parts` 临时块生效，不改 System 提示词也不污染历史记录）
 - **临时缓冲保留时长（分钟）**（`temp_ttl_minutes`，默认 `30`）
 - **已忽略记录缩略图保留天数**（`ignored_retention_days`，默认 `7`，设为 `0` 直接清除）
 - **文本 Embedding 提供商**（`embedding_provider_id`，内置下拉选择器直接点选，留空自动使用首个可用 Embedding）
@@ -38,7 +38,7 @@
 
 ## 配套人设提示词（可选）
 
-插件默认开启 `auto_inject_guide`，会自动向系统提示词追加固定精简的使用引导，**开箱即用，无需手动修改人设**。如果你关闭了 `auto_inject_guide` 并希望在机器人人格（Persona）中自定义措辞，可将以下文本追加至人设末尾（若人设中已包含 `【私人相册` 字样，自动注入也会主动跳过以避免重复）：
+插件默认开启 `auto_inject_guide`，仅在用户发图的当轮通过末尾 **Extra 临时块**（`extra_user_content_parts` + `mark_as_temp()`）附带精简存图引导，**零改 System、零破缓存、零历史污染，开箱即用无需改人设**（纯文字聊天翻旧照/改记忆/删图则由常驻缓存的 `personal_album` 工具 Schema 自动触发）。如果你关闭了 `auto_inject_guide` 并希望在机器人人格（Persona）中自定义规则，可将以下文本追加至人设末尾：
 
 ```text
 【私人相册习惯】

@@ -65,7 +65,7 @@ from astrbot_plugin_personal_album.core.retrieval import (
 )
 from astrbot_plugin_personal_album.core.web_api import AlbumWebAPI
 from astrbot_plugin_personal_album.main import (
-    _STATIC_ALBUM_GUIDE,
+    _PHOTO_TURN_GUIDE,
     PersonalAlbumPlugin,
     _coerce_slot,
 )
@@ -773,27 +773,22 @@ class PersonalAlbumTestSuite(unittest.TestCase):
                 chain=[FakeImageComponent(path=img_path)],
                 is_private=False,
             )
-            grp_req = SimpleNamespace(prompt="看看图", system_prompt="SYSTEM_CONST")
+            grp_req = SimpleNamespace(prompt="看看图", system_prompt="SYSTEM_CONST", extra_user_content_parts=[])
             await plugin.on_llm_request_inject_slots(grp_ev, grp_req)
             self.assertEqual(grp_req.prompt, "看看图")
             self.assertEqual(grp_req.system_prompt, "SYSTEM_CONST")
+            self.assertEqual(grp_req.extra_user_content_parts, [])
 
-            # Text-only private chat with default auto_inject_guide=True injects static guide once and leaves prompt untouched
+            # Text-only private chat leaves system_prompt, prompt, and extra_user_content_parts untouched (0 cache break)
             text_ev = FakeEvent(session_id="priv_1", message_id="pm_0", chain=[], is_private=True)
-            text_req = SimpleNamespace(prompt="晚安", system_prompt="SYSTEM_CONST")
+            text_req = SimpleNamespace(prompt="晚安", system_prompt="SYSTEM_CONST", extra_user_content_parts=[])
             await plugin.on_llm_request_inject_slots(text_ev, text_req)
             await plugin.on_llm_request_inject_slots(text_ev, text_req)
             self.assertEqual(text_req.prompt, "晚安")
-            self.assertEqual(text_req.system_prompt.count(_STATIC_ALBUM_GUIDE), 1)
-            self.assertTrue(text_req.system_prompt.startswith("SYSTEM_CONST\n"))
+            self.assertEqual(text_req.system_prompt, "SYSTEM_CONST")
+            self.assertEqual(text_req.extra_user_content_parts, [])
 
-            # If persona already defines 【私人相册...】, auto-injection skips to avoid duplicates
-            manual_req = SimpleNamespace(prompt="你好", system_prompt="SYSTEM_CONST\n【私人相册习惯】自定义规则")
-            await plugin.on_llm_request_inject_slots(text_ev, manual_req)
-            self.assertNotIn(_STATIC_ALBUM_GUIDE, manual_req.system_prompt)
-            self.assertEqual(manual_req.system_prompt.count("【私人相册"), 1)
-
-            # Private chat photo injection injects static guide into system_prompt once and slot marker only into prompt
+            # Photo private chat with default auto_inject_guide=True uses temporary extra_user_content_parts only
             priv_ev = FakeEvent(
                 session_id="priv_1",
                 message_id="pm_1",
@@ -801,20 +796,34 @@ class PersonalAlbumTestSuite(unittest.TestCase):
                 is_private=True,
             )
             await plugin.on_message_stage_photos(priv_ev)
-            req = SimpleNamespace(prompt="今天拍的小猫", system_prompt="SYSTEM_CONST")
+            req = SimpleNamespace(prompt="今天拍的小猫", system_prompt="SYSTEM_CONST", extra_user_content_parts=[])
             await plugin.on_llm_request_inject_slots(priv_ev, req)
             await plugin.on_llm_request_inject_slots(priv_ev, req)
-            self.assertEqual(req.system_prompt.count(_STATIC_ALBUM_GUIDE), 1)
-            self.assertNotIn("[新收到照片槽位:#1]", req.system_prompt)
-            self.assertEqual(req.prompt.count("[新收到照片槽位:#1]"), 1)
+            self.assertEqual(req.system_prompt, "SYSTEM_CONST")
+            self.assertEqual(req.prompt, "今天拍的小猫")
+            self.assertEqual(len(req.extra_user_content_parts), 1)
+            extra_part = req.extra_user_content_parts[0]
+            self.assertIn("[新收到照片槽位:#1]", extra_part.text)
+            self.assertIn(_PHOTO_TURN_GUIDE, extra_part.text)
+            self.assertTrue(getattr(extra_part, "_is_temp", False))
 
-            # When auto_inject_guide=False, system_prompt stays untouched while prompt still gets slot marker
+            # When auto_inject_guide=False, extra_user_content_parts gets slot marker only (no guide, no system_prompt edit)
             cfg["auto_inject_guide"] = False
-            req_disabled = SimpleNamespace(prompt="再发一张", system_prompt="SYSTEM_CONST")
+            req_disabled = SimpleNamespace(prompt="再发一张", system_prompt="SYSTEM_CONST", extra_user_content_parts=[])
             await plugin.on_llm_request_inject_slots(priv_ev, req_disabled)
             self.assertEqual(req_disabled.system_prompt, "SYSTEM_CONST")
-            self.assertIn("[新收到照片槽位:#1]", req_disabled.prompt)
+            self.assertEqual(len(req_disabled.extra_user_content_parts), 1)
+            self.assertIn("[新收到照片槽位:#1]", req_disabled.extra_user_content_parts[0].text)
+            self.assertNotIn(_PHOTO_TURN_GUIDE, req_disabled.extra_user_content_parts[0].text)
+
+            # Fallback when req lacks extra_user_content_parts: appends to prompt once without touching system_prompt
             cfg["auto_inject_guide"] = True
+            req_legacy = SimpleNamespace(prompt="旧版请求", system_prompt="SYSTEM_CONST")
+            await plugin.on_llm_request_inject_slots(priv_ev, req_legacy)
+            await plugin.on_llm_request_inject_slots(priv_ev, req_legacy)
+            self.assertEqual(req_legacy.system_prompt, "SYSTEM_CONST")
+            self.assertEqual(req_legacy.prompt.count("[新收到照片槽位:#1]"), 1)
+            self.assertEqual(req_legacy.prompt.count(_PHOTO_TURN_GUIDE), 1)
 
             # personal_album(action='save') with omitted target saves latest buffered photo
             save_msg = await plugin.personal_album(

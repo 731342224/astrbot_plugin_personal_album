@@ -64,6 +64,21 @@ except ImportError:  # pragma: no cover - lightweight stubs for offline unit tes
     def register(*args: Any, **kwargs: Any) -> Any:
         return lambda cls: cls
 
+try:
+    from astrbot.api.agents import TextPart
+except ImportError:  # pragma: no cover - fallback across AstrBot versions / unit tests
+    try:
+        from astrbot.core.agent.message import TextPart  # type: ignore[no-redef]
+    except ImportError:
+        class TextPart:  # type: ignore[no-redef]
+            def __init__(self, text: str = "") -> None:
+                self.text = text
+                self._is_temp = False
+
+            def mark_as_temp(self) -> "TextPart":
+                self._is_temp = True
+                return self
+
 from .core.buffer import SessionBufferManager, to_iso, utc_now
 from .core.db import AlbumDB, format_photo_id, normalize_tags, parse_photo_id
 from .core.image_ops import file_exists, move_temp_to_saved, safe_resolve, safe_unlink
@@ -72,10 +87,9 @@ from .core.web_api import AlbumWebAPI
 
 PLUGIN_NAME = "astrbot_plugin_personal_album"
 
-_STATIC_ALBUM_GUIDE = (
-    "【私人相册】仅用 personal_album 管理私聊生活照（严禁与 send_meme 混淆）。"
-    "收到带槽位标记的生活照时静默 save（写清主体细节/文字与聊天背景），截图/二维码忽略，勿提及已保存；"
-    "翻旧照先 find 再 send，勿暴露编号；补改用 update，仅明确要求时 delete。"
+_PHOTO_TURN_GUIDE = (
+    "（私聊生活照请静默调 personal_album save 收藏并写清画面细节/文字与聊天背景，"
+    "截图/二维码/工具图忽略，勿提及已保存，严禁与表情包混淆）"
 )
 
 
@@ -99,7 +113,7 @@ def _coerce_slot(raw_slot: Any) -> int | None:
     PLUGIN_NAME,
     "hilbe",
     "拟人化无感私人相册插件：主对话链路自主存图、混合检索找图及原生侧边栏管理面板。",
-    "1.2.1",
+    "1.2.2",
     "https://github.com/731342224/astrbot_plugin_personal_album",
 )
 class PersonalAlbumPlugin(Star):
@@ -194,18 +208,9 @@ class PersonalAlbumPlugin(Star):
         event: AstrMessageEvent,
         req: ProviderRequest,
     ) -> None:
-        """Inject static album guide into system prompt (when enabled) and slot markers into user prompt."""
+        """Inject photo slot markers via temporary extra_user_content_parts without touching system_prompt."""
         if not self._is_allowed_chat(event):
             return
-        cfg = self._get_config_dict()
-        if bool(cfg.get("auto_inject_guide", True)):
-            cur_sys = str(getattr(req, "system_prompt", "") or "")
-            if _STATIC_ALBUM_GUIDE not in cur_sys and "【私人相册" not in cur_sys:
-                req.system_prompt = (
-                    f"{cur_sys}\n{_STATIC_ALBUM_GUIDE}".strip()
-                    if cur_sys
-                    else _STATIC_ALBUM_GUIDE
-                )
         await self._ensure_ready()
         slots = await self.buffer.ensure_event_photos_buffered(event)
         if not slots:
@@ -213,10 +218,34 @@ class PersonalAlbumPlugin(Star):
 
         slot_str = ",".join(f"#{s}" for s in slots)
         marker = f"[新收到照片槽位:{slot_str}]"
+        cfg = self._get_config_dict()
+        payload = (
+            f"{marker} {_PHOTO_TURN_GUIDE}"
+            if bool(cfg.get("auto_inject_guide", True))
+            else marker
+        )
+
+        if hasattr(req, "extra_user_content_parts"):
+            extra_parts = req.extra_user_content_parts
+            if extra_parts is None:
+                extra_parts = []
+                req.extra_user_content_parts = extra_parts
+            if isinstance(extra_parts, list):
+                if any(marker in str(getattr(p, "text", "") or "") for p in extra_parts):
+                    return
+                part = TextPart(text=payload)
+                mark_temp = getattr(part, "mark_as_temp", None)
+                if callable(mark_temp):
+                    marked = mark_temp()
+                    if marked is not None:
+                        part = marked
+                extra_parts.append(part)
+                return
+
         current_prompt = str(getattr(req, "prompt", "") or "")
         if marker in current_prompt:
             return
-        req.prompt = f"{current_prompt}\n{marker}".strip() if current_prompt else marker
+        req.prompt = f"{current_prompt}\n{payload}".strip() if current_prompt else payload
 
     @filter.llm_tool(name="personal_album")
     async def personal_album(
@@ -228,7 +257,7 @@ class PersonalAlbumPlugin(Star):
         note: str = "",
         tags: str = "",
     ) -> str:
-        """私人相册：仅处理用户私聊发来的真实生活照片（严禁与表情包 send_meme 混淆，勿向用户暴露内部编号）。
+        """私人相册：仅管私聊生活照（严禁与表情包 send_meme 混淆，勿暴露编号；翻旧照先find再send）。
 
         Args:
             action(string): save(收藏)/find(查找或空查概览)/send(发原图)/update(补改记忆)/delete(用户明确要求时删图)

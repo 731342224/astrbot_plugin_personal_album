@@ -6,9 +6,9 @@
     "default": true
   },
   "auto_inject_guide": {
-    "description": "自动静态注入相册使用引导",
+    "description": "发图轮自动注入存图引导（Extra 临时块）",
     "type": "bool",
-    "hint": "默认开启：插件会自动向系统提示词追加固定精简规则，无需手动修改机器人人设即可开箱即用，且文本静态不变不破坏前缀缓存。若希望在人设中自定义措辞，可关闭此开关。",
+    "hint": "默认开启：仅在收到照片的当轮通过末尾 Extra 临时块（extra_user_content_parts）附带精简存图提醒，不改动 System 提示词、不破坏前缀缓存且不污染历史记录。若已在人设中自定义规则，可关闭此开关。",
     "default": true
   },
   "temp_ttl_minutes": {
