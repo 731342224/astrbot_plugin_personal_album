@@ -111,9 +111,9 @@ def _coerce_slot(raw_slot: Any) -> int | None:
 
 @register(
     PLUGIN_NAME,
-    "hilbe",
+    "夜玄",
     "拟人化无感私人相册插件：主对话链路自主存图、混合检索找图及原生侧边栏管理面板。",
-    "1.2.2",
+    "1.2.3",
     "https://github.com/731342224/astrbot_plugin_personal_album",
 )
 class PersonalAlbumPlugin(Star):

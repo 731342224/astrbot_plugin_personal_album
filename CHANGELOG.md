@@ -2,6 +2,12 @@
 
 所有 `astrbot_plugin_personal_album` 的重要版本变更均记录在此文件中。
 
+## [1.2.3] - 2026-12-27
+
+### 优化与文档
+- **AstrBot 版本兼容门槛**：`metadata.yaml` 新增 `astrbot_version: ">=4.30.4,<5"` 声明，避免低于 AstrBot v4.30.4 的环境因缺少模型选择器（`select_provider_embedding` / `select_provider_rerank`）或临时 Extra 块支持而运行时报错。
+- **补全配置说明与安装指引**：`README.md` 对照 `_conf_schema.json` 补全全部 10 项配置说明（补充 `min_image_kb`、`max_image_mb`、`enable_embedding`、`rerank_top_k`，并统一标注类型与默认值），同步精简 Git 仓库安装方式表述。
+
 ## [1.2.2] - 2026-12-18
 
 ### 优化与修复

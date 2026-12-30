@@ -15,8 +15,9 @@
 ## 安装方式
 
 ### 方式一：AstrBot WebUI 通过 Git 仓库直接安装（推荐）
-1. 将本目录推送至你的 GitHub 仓库（如 `https://github.com/731342224/astrbot_plugin_personal_album`）。
-2. 在 AstrBot WebUI「插件管理 → 安装插件」中填入仓库地址即可直接安装。
+在 AstrBot WebUI「插件管理 → 安装插件」中填入以下仓库地址即可直接安装：
+
+`https://github.com/731342224/astrbot_plugin_personal_album`
 
 ### 方式二：上传压缩包 / 手动放置
 - 将 `astrbot_plugin_personal_album` 放置于 AstrBot 的 `data/plugins/` 目录下并重载插件，或在插件管理页上传打包后的 `.zip`。
@@ -27,12 +28,18 @@
 
 在 AstrBot WebUI 插件配置页中可直接可视化设置：
 
-- **仅在私聊中启用私人相册**（`private_chat_only`，默认开启）
-- **发图轮自动注入存图引导（Extra 临时块）**（`auto_inject_guide`，默认开启，通过末尾 `extra_user_content_parts` 临时块生效，不改 System 提示词也不污染历史记录）
-- **临时缓冲保留时长（分钟）**（`temp_ttl_minutes`，默认 `30`）
-- **已忽略记录缩略图保留天数**（`ignored_retention_days`，默认 `7`，设为 `0` 直接清除）
-- **文本 Embedding 提供商**（`embedding_provider_id`，内置下拉选择器直接点选，留空自动使用首个可用 Embedding）
-- **重排序（Rerank）提供商**（`rerank_provider_id`，内置下拉选择器直接点选以开启两阶段精排）
+| 配置项 | 类型 | 默认值 | 用途与说明 |
+| --- | --- | --- | --- |
+| `private_chat_only` | `bool` | `true` | 仅在私聊中启用私人相册，避免群聊图片刷屏污染相册（推荐开启）。 |
+| `auto_inject_guide` | `bool` | `true` | 发图轮自动通过末尾 `extra_user_content_parts` 临时块注入精简存图引导，不改 System 提示词、不破坏前缀缓存且不污染历史记录；已在人设中自定义规则时可关闭。 |
+| `temp_ttl_minutes` | `int` | `30` | 临时缓冲保留时长（分钟）。收到照片后先放入暂存缓冲池等待模型决策，超时未被收藏将转为已忽略状态。 |
+| `ignored_retention_days` | `int` | `7` | 已忽略记录缩略图保留天数。过期忽略的图片会立刻删除原图释放空间，仅保留极小 WebP 缩略图供面板审查；设为 `0` 则过期后直接彻底清除。 |
+| `min_image_kb` | `int` | `10` | 最小接收图片体积（KB）。小于此体积的图标、小表情或缩略碎片将被自动忽略，不进入缓冲池。 |
+| `max_image_mb` | `int` | `20` | 最大接收图片体积（MB）。超过此体积的超大原图将被自动跳过，防止占用过高内存（设为 `0` 表示不限制）。 |
+| `enable_embedding` | `bool` | `true` | 启用异步文本向量索引。开启后在后台异步将照片描述、聊天语境和标签编码为向量，支持语义找图。 |
+| `embedding_provider_id` | `string` | `""` | 文本 Embedding 提供商（使用 `select_provider_embedding` 下拉选择器）。留空则自动使用第一个可用的 Embedding 提供商。 |
+| `rerank_provider_id` | `string` | `""` | 重排序（Rerank）提供商（使用 `select_provider_rerank` 下拉选择器）。选择后开启两阶段精排，留空则仅使用粗排。 |
+| `rerank_top_k` | `int` | `15` | 粗排召回候选数量。第一阶段（关键词 + 向量余弦相似度）召回给 Rerank 精排的候选条数。 |
 
 ---
 
